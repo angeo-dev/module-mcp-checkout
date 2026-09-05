@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<!--
+/**
+ * Copyright (c) Angeo (angeo.dev). All rights reserved.
+ * See LICENSE for license details.
+ */
+-->
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="urn:magento:framework:App/etc/routes.xsd">
+    <router id="standard">
+        <route id="angeo_mcp_checkout" frontName="angeo-mcp-checkout">
+            <module name="Angeo_McpCheckout"/>
+        </route>
+    </router>
+</config>

@@ -1,127 +1,97 @@
 # Changelog
 
-All notable changes to `angeo/module-mcp-checkout`.
-This project follows [Semantic Versioning](https://semver.org/).
+All notable changes to `angeo/module-mcp-checkout` are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and the project adheres to [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] — 2026-08-01
-
-Security-focused release. **Upgrading is recommended for every 1.0.x
-installation**, in particular any deployment relying on the hourly order caps.
-
-### Security
-
-- **Rate limits no longer fail open under concurrent calls.**
-  `OrderRateLimiter` counted orders before the order was placed and inserted the
-  audit row afterwards, so overlapping requests all read the same pre-order count
-  and all passed. With a cap of 5, ten concurrent `place_order` calls placed ten
-  orders. MCP clients issue tool calls concurrently by default, so this was
-  reachable in normal operation. Slots are now reserved *before* the order and
-  admission is decided by rank against the reservation's own row id, so N
-  simultaneous requests get N distinct ranks and exactly `limit` are admitted.
-  Reservations are released when the order fails, so a declining payment method
-  no longer drains the hourly budget — and failed attempts now consume a slot for
-  the duration of the attempt instead of being free.
-
-- **Guardrails moved to the order choke point.** All limits previously lived in
-  the MCP tool layer only. The masked `cart_id` handed to an agent is equally
-  valid against Magento's own anonymous guest-cart REST endpoints
-  (`POST /V1/guest-carts/{id}/items`, `PUT /V1/guest-carts/{id}/order`, …), which
-  knew nothing about them — so anything holding a `cart_id` could add 500 units,
-  ship to an excluded country, pick an excluded payment method and place the
-  order outside every cap and the audit log. Carts created through `create_cart`
-  are now recorded in `angeo_mcp_agent_quote`, and `Plugin\AgentOrderGuardrails`
-  enforces the full guardrail set plus the rate limit inside
-  `CartManagementInterface::placeOrder()`, whichever route reaches it. Carts not created
-  by an agent are untouched.
-
-- **Per-item quantity cap can no longer be stacked.** `add_to_cart` validated the
-  requested increment, but Magento merges same-SKU additions into one line item
-  and sums the quantity — so ten calls of `qty=5` against a cap of 5 produced a
-  line item of 50. The cap now applies to the resulting quantity, and quantity
-  and line-item counts are re-verified at order time.
-
-- **Cart resolution is bound.** `CartResolver` resolved on `masked_id` alone. It
-  now rejects carts belonging to another store view (which would otherwise be
-  judged against the wrong store's limits), carts that already carry a
-  `customer_id` (the "guest checkout only" promise was a comment, not a check),
-  and — for mutating tools — carts that have already been ordered.
-
-- **Country whitelist re-verified at `place_order`.** It was checked only in
-  `get_shipping_methods` and `set_shipping_information`, so any later address
-  change that did not come back through the MCP tool bypassed it.
-
-- **Order total cap is currency-correct.** The cap was compared against
-  `getGrandTotal()`, which is expressed in the quote currency and follows the
-  shopper's currency selection — on a multi-currency store the effective cap
-  moved with it. It is now compared against `getBaseGrandTotal()` in the store's
-  base currency.
-
-- **Rate-limit counters are per store.** `angeo_mcp_order_log` gained `store_id`,
-  and both caps now count within the store. Previously the limits were configured
-  per store but counted globally, so one store view consumed another's budget.
-
-- **Client IP removed from order status history.** It is personal data and order
-  comments are retained for the life of the order; the IP remains in
-  `angeo_mcp_order_log` under the existing seven-day retention. The
-  "placed by an AI agent via MCP" tag is unchanged.
-
-### Changed
-
-- **The demo cleanup cron ships disabled** (`angeo_mcp_checkout/cleanup/enabled`
-  now defaults to `0`). It cancels orders in `new` / `pending_payment`, and the
-  default allowed method `checkmo` leaves legitimate orders in exactly that state
-  until the merchant marks them paid — so the previous default silently cancelled
-  real bank-transfer orders 24 hours after they were placed. Log pruning still
-  runs regardless of the switch, and now also clears reservations abandoned by a
-  fatal error.
-- `Config::isCleanupEnabled()` and `getCleanupOrderAgeHours()` are store-scoped,
-  consistent with every other getter.
-- The item rollback in `add_to_cart` logs when it cannot undo an over-cap
-  addition instead of failing silently.
-- The audit row is written by the guardrail plugin and can no longer turn a
-  successfully placed order into an error response.
+## [2.0.0] - 2026-07-11
 
 ### Added
+- **Tool annotations** (MCP `ToolAnnotations`) on all six checkout tools via
+  the new `ToolAnnotationsInterface` from `angeo/module-mcp-server` 1.1.0 —
+  honestly describing behavior for clients and directory review:
+  - `get_cart`, `get_shipping_methods`: `readOnlyHint: true`;
+  - `create_cart`, `add_to_cart`: mutating, non-destructive, **not**
+    idempotent (a retried `create_cart` makes another cart; a retried
+    `add_to_cart` adds more quantity);
+  - `set_shipping_information`: mutating, non-destructive, idempotent;
+  - `place_order`: `destructiveHint: true` **and** `idempotentHint: true` —
+    the quote_id claim makes repeat calls return the original order;
+  - `openWorldHint: false` everywhere (closed commerce domain).
+- **Product type support in `add_to_cart`** beyond simple:
+  - virtual products;
+  - configurable products, two ways: pass the exact **variant SKU** (resolved
+    to the parent + `super_attribute` buy request, so the cart line shows the
+    proper configurable selection), or pass the **parent SKU + `options`**
+    map (attribute code to option label or id). Missing/invalid selections
+    fail with the full list of required attributes and available values, so
+    the agent self-corrects in one round-trip;
+  - grouped products fail with an actionable message listing the component
+    SKUs to add individually;
+  - bundle and downloadable products are declared out of scope with a clear
+    error.
+- **Pay by Link** (Stripe, Mollie, Adyen): agent orders can now be paid on a
+  PSP-hosted page behind a secure link returned by `place_order`
+  (`payment_url` in the tool response). Card and bank data never pass through
+  Magento, the MCP transport, or the chat conversation — the GDPR/PCI-clean
+  path for agentic checkout.
+- New offline payment method `angeo_mcp_paylink` (pending-payment order state;
+  cancelled by the existing cleanup cron if never paid).
+- `PaymentLinkProviderInterface` + DI-extensible `ProviderPool` (same pattern
+  as the MCP tool registry) with three built-in adapters calling PSP REST APIs
+  directly — zero new composer dependencies:
+  - Mollie Payment Links (`/v2/payment-links`),
+  - Stripe Checkout Sessions (`/v1/checkout/sessions`, expiry clamped to 24h),
+  - Adyen Pay by Link (`/paymentLinks`, Checkout API v70).
+- Webhook endpoints flipping paid orders to `processing`:
+  - `POST /angeo-mcp-checkout/webhook/stripe` — Stripe-Signature HMAC-SHA256
+    verification with timestamp tolerance,
+  - `POST /angeo-mcp-checkout/webhook/mollie` — fetch-back verification over
+    the authenticated Mollie API,
+  - `POST /angeo-mcp-checkout/webhook/adyen` — canonical HMAC verification of
+    notification items; responds `[accepted]`.
+- Admin configuration group **Pay by Link** with encrypted credential storage
+  (`Magento\Config\Model\Config\Backend\Encrypted`) and per-provider field
+  visibility.
+- GDPR data minimization defaults: only amount, currency, and order reference
+  are sent to the PSP; forwarding the customer email (for PSP receipts) is an
+  explicit opt-in, OFF by default.
 
-- `Model\GuardrailValidator` — one place where every non-rate guardrail is
-  expressed, shared by the tool layer and the plugin so they cannot drift.
-- `Model\AgentQuoteRegistry` and the `angeo_mcp_agent_quote` table.
-- `Plugin\AgentOrderGuardrails`.
-- `OrderRateLimiter::reserve()`, `confirm()`, `release()`.
+### Changed
+- Requires `angeo/module-mcp-server` **^1.1** (ToolAnnotationsInterface and
+  annotation serialization in `tools/list`).
+- New Magento module dependencies: `module-payment`, `module-catalog`,
+  `module-configurable-product`, `module-grouped-product`.
+- `place_order` response: adds `payment_url` / `payment_link_expires_at` for
+  paylink orders and instructs the agent to never collect card data in chat.
+  Link generation is fail-soft: a PSP failure never fails an already-placed
+  order.
+- `place_order` idempotent replays now also return the previously generated
+  payment link (persisted on the order payment `additional_information`).
+- Tool description updated (safe-to-retry semantics, pay-by-link handling).
 
-### Internal API changes
+### Notes
+- BREAKING (semver-major rationale): new required constructor dependency in
+  the `PlaceOrder` tool and a changed `formatSuccess` payload shape
+  (`payment_url` key may be present/null); integrations asserting the exact
+  response shape should re-validate.
+- The webhook deliberately does not create invoices or handle captures and
+  refunds — pair with the PSP's official Magento module if the full payment
+  lifecycle is required.
 
-- `CartResolver::getQuoteByMaskedId()` takes two new optional arguments,
-  `?int $storeId` and `bool $requireActive`. Existing calls keep working, but
-  omitting `$storeId` skips the store binding — pass it.
-- `PlaceOrder`, `AddToCart`, `CreateCart` and `SetShippingInformation`
-  constructors take additional dependencies. If you have `preference` or
-  constructor-argument overrides for these classes, update them and run
-  `bin/magento setup:di:compile`.
-- `OrderRateLimiter::record()` was removed; use `reserve()` / `confirm()`.
-- `assertAllowed()` remains, now documented as an advisory pre-check rather than
-  the enforcement point.
+## [1.0.0] - 2026-07-10
 
-### Upgrade notes
-
-```bash
-composer require angeo/module-mcp-checkout:^1.1
-bin/magento setup:upgrade          # adds store_id + angeo_mcp_agent_quote
-bin/magento setup:di:compile
-bin/magento cache:flush
-```
-
-Carts created before the upgrade are not in `angeo_mcp_agent_quote` and will not
-be recognised by the plugin — they remain covered by the in-tool checks only.
-They expire with normal quote lifetime; no action is needed.
-
-If you had deliberately enabled the cleanup cron, re-enable it after upgrading:
-**Stores → Configuration → Angeo → MCP Checkout → Demo Cleanup**.
-
-## [1.0.1]
-
-- Initial public release: six MCP tools (`create_cart`, `add_to_cart`,
-  `get_cart`, `get_shipping_methods`, `set_shipping_information`, `place_order`),
-  server-side caps, payment and country whitelists, audit log, and the fail-safe
-  that hides checkout tools when the MCP endpoint does not require a bearer
-  token.
+### Added
+- Six-tool MCP guest checkout lifecycle: `create_cart`, `add_to_cart`,
+  `get_cart`, `get_shipping_methods`, `set_shipping_information`,
+  `place_order`.
+- Idempotent `place_order` keyed on `quote_id` (claim/finalize/release with a
+  unique DB constraint; replays return the original order with
+  `already_placed: true`).
+- Empty-cart guard on `place_order`.
+- Hard guardrails: order total cap, per-item and per-cart quantity limits,
+  payment-method whitelist, destination-country whitelist, global and per-IP
+  hourly rate limits.
+- Order audit log, order tagging via status history, hourly cleanup cron for
+  stale unpaid agent orders and orphaned idempotency claims.
+- Pinned Magento dependency version ranges (2.4.6+).

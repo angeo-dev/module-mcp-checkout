@@ -7,8 +7,8 @@ declare(strict_types=1);
 
 namespace Angeo\McpCheckout\Model\Tool;
 
-use Angeo\McpCheckout\Model\CartResolver;
 use Angeo\McpCheckout\Model\Config;
+use Angeo\McpServer\Api\ToolAnnotationsInterface;
 use Magento\Checkout\Api\Data\ShippingInformationInterfaceFactory;
 use Magento\Checkout\Api\GuestShippingInformationManagementInterface;
 use Magento\Quote\Api\Data\AddressInterface;
@@ -16,15 +16,14 @@ use Magento\Quote\Api\Data\AddressInterfaceFactory;
 use Magento\Store\Api\Data\StoreInterface;
 use Psr\Log\LoggerInterface;
 
-class SetShippingInformation extends AbstractTool
+class SetShippingInformation extends AbstractTool implements ToolAnnotationsInterface
 {
     public function __construct(
         Config $config,
         LoggerInterface $logger,
         private readonly GuestShippingInformationManagementInterface $shippingInformationManagement,
         private readonly ShippingInformationInterfaceFactory $shippingInformationFactory,
-        private readonly AddressInterfaceFactory $addressFactory,
-        private readonly CartResolver $cartResolver
+        private readonly AddressInterfaceFactory $addressFactory
     ) {
         parent::__construct($config, $logger);
     }
@@ -34,11 +33,28 @@ class SetShippingInformation extends AbstractTool
         return 'set_shipping_information';
     }
 
+    /**
+     * MCP ToolAnnotations: mutates the quote (address, shipping method) but
+     * only overwrites its own prior value — reversible, not destructive; and
+     * repeating with the same arguments converges to the same state, so
+     * idempotent.
+     */
+    public function getAnnotations(): array
+    {
+        return [
+            'readOnlyHint' => false,
+            'destructiveHint' => false,
+            'idempotentHint' => true,
+            'openWorldHint' => false,
+        ];
+    }
+
     public function getDescription(): string
     {
-        return 'Set the shipping address, contact details and chosen shipping method on a guest cart. The billing address is set to the same address automatically.'
-            . "\n\n"
-            . 'USE THIS after the user has given their delivery details and picked a shipping method from get_shipping_methods. Returns the final order totals including shipping, which you should show the user before placing the order.';
+        return 'Set the shipping address, contact email and chosen shipping method on a guest cart. '
+            . 'Billing address is set to the same address automatically. Returns the payment methods '
+            . 'available to agents and the final order totals including shipping. Must be called '
+            . 'after get_shipping_methods and before place_order.';
     }
 
     public function getInputSchema(): array
@@ -94,10 +110,6 @@ class SetShippingInformation extends AbstractTool
     protected function doExecute(array $args, StoreInterface $store): array
     {
         $storeId = (int)$store->getId();
-
-        // Ownership check before anything is written: the cart must be a guest
-        // cart, on this store, not already ordered.
-        $this->cartResolver->getQuoteByMaskedId((string)$args['cart_id'], $storeId);
 
         $email = trim((string)$args['email']);
         if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -180,22 +192,5 @@ class SetShippingInformation extends AbstractTool
         }
 
         return $address;
-    }
-
-    /**
-     * MCP behavioural hints. These MUST match actual behaviour — Anthropic's
-     * Software Directory Policy requires descriptions and hints to reflect what
-     * the tool really does, and clients use destructiveHint to decide whether to
-     * ask the user for confirmation.
-     */
-    public function getAnnotations(): array
-    {
-        return [
-            'title'           => 'Set shipping information',
-            'readOnlyHint'    => false,
-            'destructiveHint' => false,
-            'idempotentHint'  => true,
-            'openWorldHint'   => false,
-        ];
     }
 }

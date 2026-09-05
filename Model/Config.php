@@ -22,38 +22,17 @@ class Config
     private const XML_PATH_ALLOWED_COUNTRIES = 'angeo_mcp_checkout/shipping/allowed_countries';
     private const XML_PATH_CLEANUP_ENABLED = 'angeo_mcp_checkout/cleanup/enabled';
     private const XML_PATH_CLEANUP_ORDER_AGE_HOURS = 'angeo_mcp_checkout/cleanup/order_age_hours';
-
-    /**
-     * McpServer's token requirement. Read by path rather than injecting
-     * McpServer\Model\Config, to keep this class's constructor unchanged.
-     */
-    private const XML_PATH_SERVER_REQUIRE_TOKEN = 'angeo_mcp/general/require_token';
+    private const XML_PATH_PAYLINK_ENABLED = 'angeo_mcp_checkout/paylink/enabled';
+    private const XML_PATH_PAYLINK_PROVIDER = 'angeo_mcp_checkout/paylink/provider';
+    private const XML_PATH_PAYLINK_EXPIRY_HOURS = 'angeo_mcp_checkout/paylink/expiry_hours';
+    private const XML_PATH_PAYLINK_SEND_EMAIL = 'angeo_mcp_checkout/paylink/send_customer_email';
 
     public function __construct(
         private readonly ScopeConfigInterface $scopeConfig
     ) {
     }
 
-    /**
-     * Checkout tools are available only when they are enabled AND the MCP
-     * server requires a bearer token.
-     *
-     * SECURITY (fail-safe): checkout tools place real orders. With the endpoint
-     * unauthenticated, anyone on the internet could place orders anonymously.
-     * Rather than trust an administrator to notice this, an unauthenticated
-     * server hides the checkout tools entirely — the read-only catalogue tools
-     * keep working. See isMisconfigured() for the admin-facing warning.
-     *
-     * @since 1.2.0 token requirement added
-     */
     public function isEnabled(?int $storeId = null): bool
-    {
-        return $this->isCheckoutFlagOn($storeId)
-            && $this->isServerTokenRequired($storeId);
-    }
-
-    /** The raw "enable checkout tools" flag, ignoring the token requirement. */
-    public function isCheckoutFlagOn(?int $storeId = null): bool
     {
         return $this->scopeConfig->isSetFlag(
             self::XML_PATH_ENABLED,
@@ -62,36 +41,8 @@ class Config
         );
     }
 
-    /** Whether Angeo_McpServer requires a bearer token on /mcp. */
-    public function isServerTokenRequired(?int $storeId = null): bool
-    {
-        return $this->scopeConfig->isSetFlag(
-            self::XML_PATH_SERVER_REQUIRE_TOKEN,
-            ScopeInterface::SCOPE_STORE,
-            $storeId
-        );
-    }
-
     /**
-     * True when checkout is switched on but the endpoint is unauthenticated —
-     * the dangerous combination. The tools are suppressed; this flag exists so
-     * the admin can be told why.
-     *
-     * @since 1.2.0
-     */
-    public function isMisconfigured(?int $storeId = null): bool
-    {
-        return $this->isCheckoutFlagOn($storeId)
-            && !$this->isServerTokenRequired($storeId);
-    }
-
-    /**
-     * Hard cap on quote grand total, in the store's BASE currency. 0 disables
-     * the cap.
-     *
-     * @since 1.1.0 compared against getBaseGrandTotal(). Until 1.0.1 this was
-     *        compared against the quote currency total, so on a multi-currency
-     *        store the effective cap moved with the shopper's currency choice.
+     * Hard cap on quote grand total, in the quote currency. 0 disables the cap.
      */
     public function getMaxOrderTotal(?int $storeId = null): float
     {
@@ -182,21 +133,56 @@ class Config
         return $allowed === [] || in_array(strtoupper($countryId), $allowed, true);
     }
 
-    public function isCleanupEnabled(?int $storeId = null): bool
+    public function isPayLinkEnabled(?int $storeId = null): bool
     {
         return $this->scopeConfig->isSetFlag(
-            self::XML_PATH_CLEANUP_ENABLED,
+            self::XML_PATH_PAYLINK_ENABLED,
             ScopeInterface::SCOPE_STORE,
             $storeId
         );
     }
 
-    public function getCleanupOrderAgeHours(?int $storeId = null): int
+    /**
+     * @return string One of: stripe, mollie, adyen.
+     */
+    public function getPayLinkProvider(?int $storeId = null): string
+    {
+        return (string)$this->scopeConfig->getValue(
+            self::XML_PATH_PAYLINK_PROVIDER,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+    }
+
+    public function getPayLinkExpiryHours(?int $storeId = null): int
     {
         return max(1, (int)$this->scopeConfig->getValue(
-            self::XML_PATH_CLEANUP_ORDER_AGE_HOURS,
+            self::XML_PATH_PAYLINK_EXPIRY_HOURS,
             ScopeInterface::SCOPE_STORE,
             $storeId
         ));
+    }
+
+    /**
+     * GDPR data minimization: customer email is only forwarded to the PSP
+     * (for their receipt flow) when the merchant explicitly opts in.
+     */
+    public function shouldSendCustomerEmailToPsp(?int $storeId = null): bool
+    {
+        return $this->scopeConfig->isSetFlag(
+            self::XML_PATH_PAYLINK_SEND_EMAIL,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+    }
+
+    public function isCleanupEnabled(): bool
+    {
+        return $this->scopeConfig->isSetFlag(self::XML_PATH_CLEANUP_ENABLED);
+    }
+
+    public function getCleanupOrderAgeHours(): int
+    {
+        return max(1, (int)$this->scopeConfig->getValue(self::XML_PATH_CLEANUP_ORDER_AGE_HOURS));
     }
 }

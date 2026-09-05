@@ -20,9 +20,28 @@
                 <allowed_countries>NL</allowed_countries>
             </shipping>
             <cleanup>
-                <enabled>0</enabled>
+                <enabled>1</enabled>
                 <order_age_hours>24</order_age_hours>
             </cleanup>
+            <paylink>
+                <enabled>0</enabled>
+                <provider>mollie</provider>
+                <expiry_hours>24</expiry_hours>
+                <!-- GDPR data minimization: OFF by default -->
+                <send_customer_email>0</send_customer_email>
+                <adyen_live_mode>0</adyen_live_mode>
+            </paylink>
         </angeo_mcp_checkout>
+        <payment>
+            <angeo_mcp_paylink>
+                <active>0</active>
+                <model>Angeo\McpCheckout\Model\PayLink\PaymentMethod</model>
+                <title>Pay by secure payment link</title>
+                <!-- pending_payment so the cleanup cron cancels never-paid orders -->
+                <order_status>pending_payment</order_status>
+                <group>offline</group>
+                <can_use_internal>1</can_use_internal>
+            </angeo_mcp_paylink>
+        </payment>
     </default>
 </config>

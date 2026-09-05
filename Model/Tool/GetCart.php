@@ -10,10 +10,11 @@ namespace Angeo\McpCheckout\Model\Tool;
 use Angeo\McpCheckout\Model\CartFormatter;
 use Angeo\McpCheckout\Model\CartResolver;
 use Angeo\McpCheckout\Model\Config;
+use Angeo\McpServer\Api\ToolAnnotationsInterface;
 use Magento\Store\Api\Data\StoreInterface;
 use Psr\Log\LoggerInterface;
 
-class GetCart extends AbstractTool
+class GetCart extends AbstractTool implements ToolAnnotationsInterface
 {
     public function __construct(
         Config $config,
@@ -29,11 +30,19 @@ class GetCart extends AbstractTool
         return 'get_cart';
     }
 
+    /**
+     * MCP ToolAnnotations: pure read of cart state, closed commerce domain.
+     */
+    public function getAnnotations(): array
+    {
+        return ['readOnlyHint' => true, 'openWorldHint' => false];
+    }
+
     public function getDescription(): string
     {
-        return 'Get the current contents and totals of a guest cart: line items with SKU, name, quantity and price, plus subtotal and grand total.'
-            . "\n\n"
-            . 'USE THIS whenever the user asks what is in their cart, and always before moving on to shipping — so you can show them exactly what they are about to buy.';
+        return 'Get the current contents and totals of a guest cart: line items with SKU, name, '
+            . 'quantity and price, plus subtotal and grand total. Use this to verify the cart '
+            . 'before proceeding to shipping and payment.';
     }
 
     public function getInputSchema(): array
@@ -52,33 +61,10 @@ class GetCart extends AbstractTool
 
     protected function doExecute(array $args, StoreInterface $store): array
     {
-        // Read-only: an already-ordered cart may still be inspected, but it
-        // must belong to this store and must be a guest cart.
-        $quote = $this->cartResolver->getQuoteByMaskedId(
-            (string)$args['cart_id'],
-            (int)$store->getId(),
-            false
-        );
+        $quote = $this->cartResolver->getQuoteByMaskedId((string)$args['cart_id']);
 
         return [
             'cart' => $this->cartFormatter->format($quote),
-        ];
-    }
-
-    /**
-     * MCP behavioural hints. These MUST match actual behaviour — Anthropic's
-     * Software Directory Policy requires descriptions and hints to reflect what
-     * the tool really does, and clients use destructiveHint to decide whether to
-     * ask the user for confirmation.
-     */
-    public function getAnnotations(): array
-    {
-        return [
-            'title'           => 'Get cart contents',
-            'readOnlyHint'    => true,
-            'destructiveHint' => false,
-            'idempotentHint'  => true,
-            'openWorldHint'   => false,
         ];
     }
 }
