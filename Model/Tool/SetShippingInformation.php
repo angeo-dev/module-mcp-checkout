@@ -54,14 +54,28 @@ class SetShippingInformation extends AbstractTool
                     'type' => 'string',
                     'description' => 'Customer email for order confirmation. Ask the user for it; never invent one.',
                 ],
-                'firstname' => ['type' => 'string'],
-                'lastname' => ['type' => 'string'],
+                'firstname' => [
+                    'type' => 'string',
+                    'description' => 'Recipient\'s given name, as it should appear on the delivery '
+                        . 'label. Ask the user for it; never invent one.',
+                ],
+                'lastname' => [
+                    'type' => 'string',
+                    'description' => 'Recipient\'s family name. Ask the user for it; never invent one.',
+                ],
                 'street' => [
                     'type' => 'string',
                     'description' => 'Street and house number, e.g. "Keizersgracht 123".',
                 ],
-                'city' => ['type' => 'string'],
-                'postcode' => ['type' => 'string'],
+                'city' => [
+                    'type' => 'string',
+                    'description' => 'Destination city or town.',
+                ],
+                'postcode' => [
+                    'type' => 'string',
+                    'description' => 'Destination postal code, in the destination country\'s own '
+                        . 'format. Use the same value that was quoted through get_shipping_methods.',
+                ],
                 'country_id' => [
                     'type' => 'string',
                     'description' => 'ISO 3166-1 alpha-2 country code, e.g. "NL".',
@@ -88,6 +102,7 @@ class SetShippingInformation extends AbstractTool
                 'city', 'postcode', 'country_id', 'telephone',
                 'carrier_code', 'method_code',
             ],
+            'additionalProperties' => false,
         ];
     }
 

@@ -98,6 +98,7 @@ class PlaceOrder extends AbstractTool
                 ],
             ],
             'required' => ['cart_id'],
+            'additionalProperties' => false,
         ];
     }
 

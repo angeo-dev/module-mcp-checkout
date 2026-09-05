@@ -44,6 +44,7 @@ class CreateCart extends AbstractTool
             'type' => 'object',
             'properties' => new \stdClass(),
             'required' => [],
+            'additionalProperties' => false,
         ];
     }
 

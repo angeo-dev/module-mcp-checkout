@@ -3,6 +3,42 @@
 All notable changes to `angeo/module-mcp-checkout`.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.1.1] — 2026-09-05
+
+A tool-contract release, paired with `angeo/module-mcp-server` 2.1.1. No
+behavioural change to carts, checkout or payment: what changes is the schema
+these tools publish, which is what a model reads before it fills an argument.
+
+### Fixed
+
+- **Every input schema now sets `additionalProperties: false`.** Five of the
+  six tools accepted unknown properties. A schema that does so gives a caller
+  no signal when it guessed an argument name wrong: the extra key is dropped
+  in silence and the call proceeds on defaults. On `set_shipping_information`
+  that is the distance between a mistyped field and an order shipped to the
+  wrong address. `add_to_cart` had one nested inside `options` — that is the
+  value schema for that map, and the root needed its own.
+
+- **`firstname`, `lastname`, `city` and `postcode` are described.** They were
+  bare `{"type": "string"}`. A type says what shape a value has, never what it
+  means — whether a postcode is the destination's or the store's, in whose
+  format. `postcode` now says to reuse the value already quoted through
+  `get_shipping_methods`, and the two name fields carry the same instruction
+  the `email` and `telephone` fields already did: ask, never invent.
+
+### Added
+
+- Two assertions in `Test\Unit\Model\Tool\ToolContractTest`:
+  `additionalProperties` must be `false`, and every argument must carry a
+  description or a meaning-bearing constraint. The existing test checked that
+  required arguments appear in `properties`, which both defects passed.
+
+### Not changed
+
+- `place_order` keeps `openWorldHint: true`. It is deliberate and documented:
+  placing an order may call an external payment provider to mint the
+  pay-by-link, so the tool does reach outside the store.
+
 ## [2.1.0] — 2026-08-26
 
 Merge release. 2.0.0 was branched from 1.0.x and shipped pay-by-link and product-type

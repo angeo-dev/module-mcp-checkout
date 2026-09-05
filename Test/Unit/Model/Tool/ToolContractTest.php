@@ -206,6 +206,59 @@ class ToolContractTest extends TestCase
         }
     }
 
+    /**
+     * A schema that accepts unknown properties gives a caller no signal that
+     * it guessed an argument name wrong: the extra key is dropped in silence
+     * and the call runs with a default. On a checkout tool that is the
+     * difference between a mistyped address field and an order shipped to the
+     * wrong place.
+     *
+     * @dataProvider toolProvider
+     * @param class-string $class
+     */
+    public function testInputSchemaRejectsUnknownProperties(string $class): void
+    {
+        $schema = $this->makeTool($class)->getInputSchema();
+
+        $this->assertFalse(
+            $schema['additionalProperties'] ?? true,
+            'Input schema must set additionalProperties to false'
+        );
+    }
+
+    /**
+     * Every argument needs a description or a constraint that carries its
+     * meaning.
+     *
+     * A type says what shape a value has, never what it means: "string" does
+     * not say whether a postcode is the destination's or the store's, or in
+     * whose format. The model fills these arguments from these strings alone.
+     *
+     * @dataProvider toolProvider
+     * @param class-string $class
+     */
+    public function testEveryArgumentCarriesItsMeaning(string $class): void
+    {
+        $tool = $this->makeTool($class);
+        $schema = $tool->getInputSchema();
+        $properties = $schema['properties'] ?? [];
+
+        if ($properties instanceof \stdClass) {
+            $properties = (array) $properties;
+        }
+
+        foreach ($properties as $field => $spec) {
+            $carried = ($spec['description'] ?? '') !== ''
+                || ($spec['enum'] ?? []) !== []
+                || isset($spec['minimum'], $spec['maximum']);
+
+            $this->assertTrue(
+                $carried,
+                sprintf('%s.%s has no description or constraints', $tool->getName(), $field)
+            );
+        }
+    }
+
     public function testToolNamesAreUnique(): void
     {
         $names = [];

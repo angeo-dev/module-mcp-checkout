@@ -63,6 +63,7 @@ class GetShippingMethods extends AbstractTool
                 ],
             ],
             'required' => ['cart_id', 'country_id', 'postcode'],
+            'additionalProperties' => false,
         ];
     }
 

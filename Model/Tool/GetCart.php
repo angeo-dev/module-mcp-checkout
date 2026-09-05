@@ -47,6 +47,7 @@ class GetCart extends AbstractTool
                 ],
             ],
             'required' => ['cart_id'],
+            'additionalProperties' => false,
         ];
     }
 

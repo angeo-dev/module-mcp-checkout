@@ -107,6 +107,10 @@ class AddToCart extends AbstractTool
                 ],
             ],
             'required' => ['cart_id', 'sku'],
+            // The additionalProperties inside "options" is that map's value
+            // schema, not this one: the root still has to refuse unknown
+            // arguments of its own.
+            'additionalProperties' => false,
         ];
     }
 
