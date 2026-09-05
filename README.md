@@ -1,62 +1,130 @@
-# Angeo_McpCheckout
+[![Packagist Version](https://img.shields.io/packagist/v/angeo/module-mcp-checkout?style=flat-square)](https://packagist.org/packages/angeo/module-mcp-checkout)
+[![License](https://img.shields.io/packagist/l/angeo/module-mcp-checkout?style=flat-square)](LICENSE)
+[![PHP](https://img.shields.io/badge/PHP-8.1%20--%208.4-777bb4?style=flat-square)](composer.json)
+[![Magento](https://img.shields.io/badge/Magento-2.4.6%2B-f26322?style=flat-square)](https://github.com/magento/magento2)
 
-Guest cart and checkout **MCP tools** for Magento 2 / Adobe Commerce.
+# MCP Checkout for Magento 2 — AI Agent Cart & Order Tools
 
-Extends [`angeo/module-mcp-server`](https://packagist.org/packages/angeo/module-mcp-server) v1.1.0+ with six write tools that let an AI agent (Claude or any MCP client) complete a full **discovery → cart → checkout** flow against a real Magento store — with hard, server-side guardrails on every step.
+**Six MCP tools that let an AI agent go from a product search to a placed order in a real Magento store — with every guardrail enforced server-side, at the order choke point.**
 
-> This is the transactional layer behind the "Watch an AI agent buy from Magento" demo at angeo.dev. The `module-mcp-server` read tools (`search_products`, `get_product`, `list_categories`, `get_store_info`) provide discovery; this module adds the cart and order tools that close the loop.
+`angeo/module-mcp-checkout` extends [`angeo/module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) v1.1+ with guest cart and checkout tools, so Claude or any MCP client can complete a full **discovery → cart → checkout** flow against Magento 2 / Adobe Commerce. No browser automation, no scraping, no headless driver that breaks on the next theme deploy.
+
+> **Watch it happen:** [Claude places a real order in Magento 2 via MCP](https://angeo.dev/ai-agent-checkout-in-magento-2-claude-places-a-real-order-via-mcp/) — full tool sequence and a real `order_number` from a live store.
+
+📖 Module page: [angeo.dev/modules/mcp-checkout](https://angeo.dev/modules/mcp-checkout/) · End-user docs: [angeo.dev/docs/mcp-checkout](https://angeo.dev/docs/mcp-checkout/)
+
+> ⚠️ **This module lets an AI agent place real orders.** It is disabled by default. Read the [security model](#security-model) and set every limit deliberately before enabling it on a store with real payment methods.
+
+## Contents
+
+- [Tools](#tools)
+- [Tool annotations](#tool-annotations)
+- [How it plugs into module-mcp-server](#how-it-plugs-into-module-mcp-server)
+- [Security model](#security-model)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Store prerequisites](#store-prerequisites-easy-to-miss)
+- [Pay by Link](#pay-by-link-stripe--mollie--adyen)
+- [GDPR notes](#gdpr-notes)
+- [Connecting Claude](#connecting-claude)
+- [Design decisions](#design-decisions)
+- [FAQ](#faq)
+- [Changelog](CHANGELOG.md)
+- [The Angeo agentic stack](#the-angeo-agentic-stack)
 
 ## Tools
 
 | Tool | Purpose |
-|---|---|
+| --- | --- |
 | `create_cart` | Create an empty guest cart, returns `cart_id` |
 | `add_to_cart` | Add a product by SKU — simple, virtual, and configurable (variant SKU, or parent SKU + `options`); enforces qty / item-count / order-total caps |
 | `get_cart` | Line items and totals |
 | `get_shipping_methods` | Estimate shipping for a destination; enforces country whitelist |
 | `set_shipping_information` | Address + email + shipping method; returns allowed payment methods and final totals |
-| `place_order` | Places the order; enforces rate limits, total cap, payment whitelist; **idempotent** (a retry for the same cart returns the existing order, never a duplicate); tags and audit-logs the order |
+| `place_order` | Places the order; pre-flights every cap for a clear agent-facing message, then the guardrail plugin re-verifies and reserves the rate-limit slot; tags and audit-logs the order; returns a PSP `payment_url` when pay-by-link is in use, and replays the original order if the call is retried |
 
-Canonical agent flow: `search_products` → `add_to_cart` → `get_shipping_methods` → `set_shipping_information` → *user confirms total* → `place_order`. The SKU returned by the server's `search_products` / `get_product` feeds straight into `add_to_cart`.
+Canonical agent flow:
 
-### Tool annotations
+```
+search_products → add_to_cart → get_shipping_methods
+  → set_shipping_information → user confirms total → place_order
+```
 
-Every tool declares MCP `ToolAnnotations` (via `ToolAnnotationsInterface` from `angeo/module-mcp-server` 1.1.0), and they honestly match runtime behavior — which is exactly what a Connectors Directory reviewer verifies:
+The SKU returned by the server's `search_products` / `get_product` feeds straight into `add_to_cart`.
 
-| Tool | readOnly | destructive | idempotent |
-|---|---|---|---|
-| `get_cart`, `get_shipping_methods` | true | — | — |
-| `create_cart` | false | false | **false** — a retry creates *another* cart |
-| `add_to_cart` | false | false | **false** — a retry adds *more* quantity |
-| `set_shipping_information` | false | false | true — same args converge to the same state |
-| `place_order` | false | **true** | **true** — guaranteed by the quote_id claim (see below) |
+## Tool annotations
 
-`place_order` being both destructive *and* idempotent is the deliberate headline: the one irreversible action in the flow is also the one action that is safe to retry. `openWorldHint` is `false` across the board — these tools operate on a closed commerce domain. Per the MCP spec, annotations are hints for clients, not security boundaries; the guardrails above are what actually enforce behavior.
+Every tool declares MCP `ToolAnnotations`, including a human-readable `title`, and they match runtime behaviour — which is what a Connectors Directory reviewer verifies:
+
+| Tool | title | readOnly | destructive | idempotent | openWorld |
+| --- | --- | --- | --- | --- | --- |
+| `create_cart` | Create cart | false | false | false | false |
+| `add_to_cart` | Add item to cart | false | false | false | false |
+| `get_cart` | Get cart contents | true | false | true | false |
+| `get_shipping_methods` | Get shipping methods | true | false | true | false |
+| `set_shipping_information` | Set shipping information | false | false | true | false |
+| `place_order` | Place order | false | **true** | false | **true** |
+
+`place_order` is the only destructive tool, and the only one with `openWorldHint: true` — placing the order can call out to a payment provider to mint the pay-by-link. Its `idempotentHint` is deliberately `false`: a retry against the *same cart* is safe and returns the original order, but the same arguments against a new cart are a second, intended order, and the hint is about arguments rather than carts.
+
+Per the MCP spec, annotations are hints for clients, not security boundaries. The [security model](#security-model) below is what actually enforces behaviour. The matrix above is pinned by a unit test, so it cannot drift from the code without the build failing.
 
 ## How it plugs into module-mcp-server
 
 Tools implement `Angeo\McpServer\Api\ToolInterface` (verified against v1.0.0):
 
-- **Availability gating**: `isAvailable()` returns the admin enable flag, so when checkout is disabled the tools vanish from `tools/list` entirely — they never appear to agents, rather than failing at call time.
-- **Error model**: business errors are thrown as `\InvalidArgumentException`, which the server maps to an `isError` **tool result** (structured, agent-readable) rather than a protocol error — exactly as the server contract requires. Internal errors are logged in full and returned as a generic actionable message; no paths or SQL ever reach the agent.
-- **Registration**: `etc/di.xml` injects all six tools into `Angeo\McpServer\Model\Tool\ToolRegistry` via its `tools` array argument.
+- **Availability gating** — `isAvailable()` returns the admin enable flag, so when checkout is disabled the tools vanish from `tools/list` entirely. They never appear to agents, rather than failing at call time.
+- **Error model** — business errors are thrown as `\InvalidArgumentException`, which the server maps to an `isError` **tool result** (structured, agent-readable) rather than a protocol error, exactly as the server contract requires. Internal errors are logged in full and returned as a generic actionable message; no paths or SQL ever reach the agent.
+- **Registration** — `etc/di.xml` injects all six tools into `Angeo\McpServer\Model\Tool\ToolRegistry` via its `tools` array argument.
 
-Requires `module-mcp-server` **1.1.0+** (for `ToolAnnotationsInterface` and annotation serialization in `tools/list`); no other server changes are needed.
+No changes to `module-mcp-server` are required.
 
 ## Security model
 
-Disabled by default; every guardrail is enforced server-side — an agent (or a malicious MCP client) cannot bypass them regardless of prompting:
+Disabled by default. A limit written into a system prompt is advisory; a limit enforced in PHP before the order is placed is not.
 
-- **Guest checkout only.** Never touches customer accounts or stored payment data.
-- **Payment method whitelist**, default `checkmo` (offline). Online methods must be explicitly allowed.
-- **Order total cap** (default 100, store currency) — enforced at `add_to_cart` (with rollback of the offending item) and re-checked at `place_order`.
-- **Qty / cart-size caps** (default 5 per item, 10 line items).
-- **Rate limits**: global orders/hour (default 10) and per-IP orders/hour (default 10). **Important:** the server already rate-limits requests per client key (`REMOTE_ADDR|sha256(token)`), and cloud MCP clients like Claude connect from a *small pool of provider egress IPs* — so the **global** cap is the real safety valve here; the per-IP cap is a secondary brake for direct callers. Backed by a DB table (`angeo_mcp_order_log`), `open_basedir`-safe, doubling as an audit trail.
-- **Country whitelist** for shipping (default `NL`). Note this is independent of Magento's own allowed-countries setting — both must permit the destination.
-- **Idempotent `place_order`**: agent clients retry tool calls as a matter of course — a `place_order` whose response is lost to a timeout will be retried, and a naive implementation would create a second order. This module claims each cart by `quote_id` in `angeo_mcp_order_log` **before** the order is created, under a unique key, so a repeated or concurrent `place_order` for the same cart resolves to the original order and returns it (with `already_placed: true`) instead of placing a duplicate. Placement failures release the claim so a genuine retry still works.
-- **Empty-cart guard**: `place_order` refuses an empty cart with an actionable message rather than producing a zero-total order.
-- **Order tagging**: every agent order gets a status-history comment with the client IP.
-- **Demo hygiene cron**: hourly job cancels unpaid agent orders older than 24h (configurable; disable for stores taking real agent orders).
+### Where enforcement lives
+
+Since **1.1.0** the guardrails are applied in `Plugin\AgentOrderGuardrails`, on `Magento\Quote\Model\CartManagementInterface::placeOrder()` — the single point every route to a placed order passes through. The checks inside the MCP tools remain as a fast pre-flight so the agent gets a specific, recoverable message, but they are not the boundary.
+
+This matters more than it sounds. The masked `cart_id` handed to an agent is **also a valid credential for Magento's own anonymous guest-cart REST endpoints**:
+
+```
+POST /rest/V1/guest-carts/{cartId}/items
+POST /rest/V1/guest-carts/{cartId}/shipping-information
+PUT  /rest/V1/guest-carts/{cartId}/order
+```
+
+In 1.0.x every cap lived in the tool layer, so anything holding a `cart_id` — a compromised agent, a leaked transcript, a verbose log — could add 500 units, ship anywhere, pick any enabled payment method and place the order outside every limit and outside the audit log. Carts created via `create_cart` are now flagged in `angeo_mcp_agent_quote`, and the plugin applies the full guardrail set to them wherever the order request originates. Carts that were not created by an agent are untouched.
+
+**Treat `cart_id` as a bearer token.** The caps are what bound the damage if it leaks; they are no longer avoidable by changing entry point.
+
+### The guardrails
+
+- **Guest checkout only** — enforced, not assumed. Carts carrying a `customer_id` are rejected, as are carts belonging to another store view and carts already ordered. The blast radius of a compromised agent session is one guest cart.
+- **Payment method whitelist**, default `checkmo` (offline). Online methods must be explicitly allowed. Verified at `place_order` and again at the choke point.
+- **Order total cap** (default 100, **base currency**) — enforced at `add_to_cart` with rollback of the offending item, and re-verified against final totals including shipping and tax when the order is placed.
+- **Qty / cart-size caps** (default 5 per item, 10 line items). The quantity cap applies to the *resulting* quantity, so repeated additions of the same SKU cannot stack past it, and both are re-verified at order time.
+- **Country whitelist** for shipping (default `NL`), checked at estimation, at address save, and again at order time. Independent of Magento's own allowed-countries setting — both must permit the destination.
+- **Rate limits** — global orders/hour (default 10) and per-IP orders/hour (default 10), counted per store. Slots are reserved before the order and released if it fails, so concurrent calls cannot overshoot the cap and a failing payment method cannot drain the budget. Backed by a DB table (`angeo_mcp_order_log`), `open_basedir`-safe, doubling as an audit trail. *Important:* the server already rate-limits requests per client key (`REMOTE_ADDR|sha256(token)`), and cloud MCP clients like Claude connect from a small pool of provider egress IPs — so the **global** cap is the real safety valve; the per-IP cap is a best-effort secondary brake, and behind a proxy it is only as trustworthy as your forwarded-header configuration.
+- **Safe retries** — MCP clients retry tool calls on transport errors. The quote is deactivated once ordered and `CartResolver` refuses an inactive cart for mutation, so a retry cannot produce a second order; the audit row lets `place_order` resolve and return the original order with `already_placed: true` instead of an unhelpful error.
+- **Order tagging** — every agent order gets a status-history comment identifying it as agent-placed. The client IP is kept in `angeo_mcp_order_log` under a seven-day retention rather than in the order history, which is retained indefinitely.
+- **Demo hygiene cron** — **off by default.** When enabled it cancels unpaid agent orders older than 24h. Offline methods such as `checkmo` leave legitimate orders in exactly that state, so enable it on demo and staging only.
+
+### Known limits of the model
+
+- Guardrails bind to carts created through `create_cart`. A cart created by other means and then driven through the MCP tools is subject to the in-tool checks but is not flagged for the plugin.
+- The per-IP cap is advisory in any deployment behind a CDN or load balancer. Rely on the global cap.
+- `module-mcp-server` owns bearer-token validation and per-client-key rate limiting. This module's fail-safe depends on `angeo_mcp/general/require_token`.
+
+Found a vulnerability? See [SECURITY.md](SECURITY.md) — please do not open a public issue.
+
+## Requirements
+
+- Magento Open Source / Adobe Commerce **2.4.6+**
+- **PHP 8.1 – 8.4** (matches `module-mcp-server`)
+- [`angeo/module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) **^1.1** — for `ToolAnnotationsInterface` and annotation serialisation in `tools/list`
+- No PSP SDKs: the pay-by-link adapters call Stripe, Mollie and Adyen REST APIs directly
 
 ## Installation
 
@@ -73,87 +141,128 @@ Configure and enable at **Stores → Configuration → Angeo → MCP Checkout (A
 ### Store prerequisites (easy to miss)
 
 1. **`angeo/module-mcp-server` enabled** (`angeo_mcp/general/enabled = 1`) and reachable over HTTPS.
-2. **Guest checkout on**: Stores → Configuration → Sales → Checkout → *Allow Guest Checkout = Yes*. This module is guest-only.
-3. **An offline payment method enabled** matching the whitelist: Sales → Payment Methods → *Check / Money Order* (`checkmo`). If none is enabled, `set_shipping_information` reports "no payment methods".
+2. **Guest checkout on** — Stores → Configuration → Sales → Checkout → *Allow Guest Checkout = Yes*. This module is guest-only.
+3. **A whitelisted payment method enabled** — Sales → Payment Methods → *Check / Money Order* (`checkmo`) for demos, or *Pay by secure payment link* (`angeo_mcp_paylink`) for real money. If none is enabled, `set_shipping_information` reports "no payment methods".
 4. **A shipping method + carrier enabled** (e.g. Flat Rate) that serves your allowed countries.
-5. **Cron running** (for the cleanup job).
-6. **Salable products** in supported types: simple, virtual, and configurable are fully supported by `add_to_cart` since 2.0.0. Grouped products resolve to actionable guidance (add the components individually); bundle and downloadable products are out of scope for this release.
+5. **Cron running**, for the cleanup job.
+6. **Salable products** in a supported type — simple, virtual and configurable are supported. Grouped products return actionable guidance to add the components individually; bundle and downloadable are out of scope for this release.
+
+## Pay by Link (Stripe / Mollie / Adyen)
+
+The structural problem with agentic payments is simple: **no card number may ever appear in a chat transcript** — not for PCI DSS, not for GDPR, not for basic sanity. Pay by Link splits the flow:
+
+1. The agent places the order with the `angeo_mcp_paylink` payment method; the order lands in **pending payment**.
+2. The module calls the configured PSP and gets back an opaque, hosted payment link, returned by `place_order` as `payment_url` with `payment_link_expires_at`.
+3. The agent shows the link to the customer, who pays **on the PSP's own page**. Magento, the MCP transport and the conversation never see payment credentials.
+4. The PSP webhook confirms payment and the module flips the order to **processing** — signature-verified, idempotent, and gated to paylink orders sitting in pending state.
+5. If the link is never paid the order stays pending; enable the demo cleanup cron on staging if you want those cancelled automatically, and align its age with the link validity.
+
+Link generation is fail-soft: a PSP outage never fails an order that has already been placed. The agent is told the store will follow up, and the failure is recorded in the order comments.
+
+Setup:
+
+1. Enable **Pay by secure payment link** (Sales → Payment Methods) and add `angeo_mcp_paylink` to *Allowed Payment Method Codes*.
+2. In **Pay by Link** config, pick a provider and paste its API credentials — stored encrypted.
+3. Register the webhook with the PSP:
+   - Stripe — endpoint `https://<store>/angeo-mcp-checkout/webhook/stripe`, event `checkout.session.completed`; paste the signing secret into config.
+   - Mollie — nothing to register; the webhook URL is attached to every link automatically.
+   - Adyen — standard webhook to `https://<store>/angeo-mcp-checkout/webhook/adyen` with an HMAC key; paste the key (hex) into config.
+4. Test with the PSP's test credentials first. Adyen live mode additionally needs the live URL prefix.
+
+Scope: the webhook marks orders paid. Invoices, captures and refunds are deliberately out of scope — pair with the PSP's official Magento integration if you need the full payment lifecycle. Zero-decimal currencies (JPY, KRW, …) are rejected fail-closed rather than mischarged 100×.
+
+Extensibility: add a PSP from any module by implementing `Angeo\McpCheckout\Api\PaymentLinkProviderInterface` and registering the adapter in `ProviderPool` via `di.xml` — the same pattern as the MCP tool registry.
+
+## GDPR notes
+
+- **What the PSP receives**: amount, currency, and the order increment id as reference. The customer email is forwarded **only** on explicit merchant opt-in, for the PSP's receipt flow (Mollie payment links take no email at all). Name, address and cart contents are never sent.
+- **What the chat sees**: the opaque payment URL and the order number. No payment credentials, ever. The tool description instructs the agent to refuse card data in conversation.
+- **Roles**: the merchant is the controller; Stripe/Mollie/Adyen act per their own DPAs — link those from your privacy policy.
+- **Audit log**: `angeo_mcp_order_log` stores the client IP for rate limiting and fraud prevention (legitimate interest, Art. 6(1)(f)); rows are pruned after 7 days by cron, independently of the demo cleanup switch. For cloud-hosted agents the IP identifies the AI provider's egress pool, not the person.
+- **Order status history** carries no client IP — deliberately, since order comments are retained for the life of the order.
+
+This is engineering documentation, not legal advice.
 
 ## Connecting Claude
 
-`module-mcp-server` exposes `POST /mcp` (Streamable HTTP, single request/response — no SSE, which keeps Varnish/shared-hosting compatibility trivial). Two connection paths:
+`module-mcp-server` exposes `POST /mcp` (Streamable HTTP, single request/response — no SSE, which keeps Varnish and shared-hosting compatibility trivial). Two connection paths:
 
-**Public demo (no auth)** — leave `angeo_mcp/general/require_token = No`. In Claude: Settings → Connectors → Add custom connector → URL `https://demo.angeo.dev/mcp` → Add, then enable it per conversation via the "+" menu. This is the frictionless "Try it yourself" path for the demo page.
+**Public demo (no auth)** — leave `angeo_mcp/general/require_token = No`. In Claude: Settings → Connectors → Add custom connector → URL `https://demo.angeo.dev/mcp` → Add, then enable it per conversation via the "+" menu. This is the frictionless "try it yourself" path for the demo store.
 
-**Authenticated (recommended for real stores)** — set `require_token = Yes`. Create a Magento Integration (System → Extensions → Integrations) granting only the `Angeo_McpServer::agent_access` resource, activate it, and use its **Access Token** as a Bearer token. Revoking the integration instantly cuts agent access. Note: the claude.ai custom-connector UI negotiates OAuth, not static bearer tokens; for static-token testing use the MCP Inspector or Claude Code (`claude mcp add --transport http ... -H "Authorization: Bearer <token>"`). For current connector steps see https://support.claude.com.
+**Authenticated (recommended for real stores)** — set `require_token = Yes`. Create a Magento Integration (System → Extensions → Integrations) granting only the `Angeo_McpServer::agent_access` resource, activate it, and use its **Access Token** as a Bearer token. Revoking the integration instantly cuts agent access.
 
-Deployment note: the server sets `Cache-Control: no-store` on `/mcp`, but add a Varnish VCL bypass for the route — full-page cache in front of `/mcp` is the #1 Magento-specific pitfall.
+Note: the claude.ai custom-connector UI negotiates OAuth, not static bearer tokens. For static-token testing use the MCP Inspector or Claude Code:
 
-Example demo prompt:
+```bash
+claude mcp add --transport http my-store https://your-store.example/mcp \
+  -H "Authorization: Bearer <token>"
+```
+
+For current connector steps see <https://support.claude.com>.
+
+**Deployment note:** the server sets `Cache-Control: no-store` on `/mcp`, but add a Varnish VCL bypass for the route — full-page cache in front of `/mcp` is the number one Magento-specific pitfall.
+
+Example prompt:
 
 > "I need a gift — a ceramic vase under €60, neutral colours, shipped to the Netherlands. Find options, compare them, and place the order to [address]."
 
 ## Design decisions
 
-- **Magento service contracts, not HTTP self-calls**: `GuestCartManagementInterface`, `GuestCartItemRepositoryInterface`, `GuestShipmentEstimationInterface`, `GuestShippingInformationManagementInterface`, `GuestPaymentInformationManagementInterface`. Same code paths as core REST, no extra hop, compatible with checkout extensions on those contracts.
+- **Magento service contracts, not HTTP self-calls** — `GuestCartManagementInterface`, `GuestCartItemRepositoryInterface`, `GuestShipmentEstimationInterface`, `GuestShippingInformationManagementInterface`, `GuestPaymentInformationManagementInterface`. Same code paths as core REST, no extra hop, compatible with checkout extensions built on those contracts.
 - **Compact tool outputs** with a `next_step` hint on each — verbose payloads measurably degrade agent decisions and waste context.
-- **Fail-closed everywhere**: missing config, empty payment whitelist, or a breached cap block the order rather than falling back to something permissive.
+- **Fail-closed everywhere** — missing config, an empty payment whitelist, or a breached cap blocks the order rather than falling back to something permissive.
 
-## Idempotency & retries
+## FAQ
 
-MCP clients retry `tools/call` on transport errors, and `place_order` mutates real state, so idempotency is a correctness requirement, not a nicety. The guarantee here is keyed on the cart's `quote_id`:
+**Can an AI agent really place a live order?**
+Yes — that is what the six tools do, and there is a [recorded demo with a real order number](https://angeo.dev/ai-agent-checkout-in-magento-2-claude-places-a-real-order-via-mcp/). Which is precisely why every guardrail is enforced in Magento rather than requested in a prompt, and why the module ships disabled.
 
-1. On `place_order`, before doing anything, the tool checks `angeo_mcp_order_log` for an order already recorded against this `quote_id`. If found, it returns that order immediately with `already_placed: true`.
-2. Otherwise it *claims* the quote by inserting a row (with a null `order_id`) under a **unique key on `quote_id`**. Two concurrent retries race on this insert; exactly one wins and proceeds, the loser resolves the winner's order.
-3. Only after a successful claim is the order placed via `savePaymentInformationAndPlaceOrder`; the real `order_id` is then written back to the claimed row.
-4. If placement throws, the claim is released so a legitimate later retry is not blocked.
+**What stops an agent buying a thousand units?**
+Server-side caps: order total, quantity per item, line-item count, and orders per hour (global and per IP). All of them are re-verified inside `CartManagementInterface::placeOrder()`, not only when the item is added — so they hold even if the order request never goes through the `place_order` tool. The quantity cap applies to the resulting line quantity, so repeated small additions cannot stack past it.
 
-Net effect: a given cart yields at most one order, regardless of how many times an agent calls `place_order`. The response shape is identical on the first call and on replays (aside from the `already_placed` flag), so agents that re-issue the call still get a clean success to report to the user.
+**Is this the same as ACP Instant Checkout?**
+No. ACP Instant Checkout is OpenAI's purchase flow inside ChatGPT and requires merchant approval — see [`module-openai-instant-checkout`](https://github.com/angeo-dev/module-openai-instant-checkout). MCP checkout is an open tool surface any MCP client can drive, with no approval process. Different clients, different gatekeeping, both worth having.
 
-> Scope note: idempotency is per **cart**. A brand-new cart is a new order by definition — if an agent creates a second cart with the same items and calls `place_order`, that is a second, intentional order. The guard protects against *retrying the same operation*, not against an agent deliberately ordering twice.
+**Why guest checkout only?**
+So there are no stored credentials for an agent session to compromise, and no customer account to take over. It also keeps the module out of any flow that touches saved payment data.
 
-## Pay by Link (Stripe / Mollie / Adyen) — v2.0.0
+**Can I use it with online payment methods?**
+Technically yes — the whitelist is configurable. Do it only after you have exercised the flow on staging and reviewed the caps, and review it against your own PCI scope. The default is offline (`checkmo`) for a reason.
 
-The structural problem with agentic payments is simple: **no card number may ever appear in a chat transcript** — not for PCI DSS, not for GDPR, not for basic sanity. Pay by Link resolves it by splitting the flow:
+**Does it support configurable or bundle products?**
+Configurable, yes — either by the exact variant SKU or by the parent SKU plus an `options` map; an incomplete selection comes back with every required attribute and its available values, so the agent can correct itself in one more call. Grouped products return the component SKUs to add individually. Bundle and downloadable are still out of scope.
 
-1. The agent places the order with the `angeo_mcp_paylink` payment method; the order lands in **pending payment**.
-2. The module calls the configured PSP and gets back an opaque, hosted payment link, which `place_order` returns as `payment_url` (with `payment_link_expires_at`).
-3. The agent shows the link to the customer, who pays **directly on the PSP page** — Stripe, Mollie, or Adyen. Magento, the MCP transport, and the conversation never see payment credentials.
-4. The PSP webhook confirms the payment and the module flips the order to **processing** (signature-verified, idempotent, gated to paylink orders in pending state only).
-5. If the link is never paid, the existing cleanup cron cancels the order after the configured age — align the cron age with the link validity.
+**How does the agent pay without handling card data?**
+It doesn't handle card data at all. With pay-by-link enabled, `place_order` returns a `payment_url` to a page hosted by Stripe, Mollie or Adyen, and the customer pays there. Card tokenisation needs a PCI-compliant browser form, so the agent flow stays outside PCI scope entirely.
 
-Setup:
+**What happens if the agent retries `place_order`?**
+It gets the order that was already placed, with `already_placed: true` — not a duplicate and not an error. The cart is deactivated at order time, so a second order from the same cart is impossible regardless of how the retry arrives.
 
-1. Enable the **Pay by secure payment link** method (Sales > Payment Methods) and add `angeo_mcp_paylink` to *Allowed Payment Methods* in the module config.
-2. In **Pay by Link** config, pick a provider and paste its API credentials (stored encrypted).
-3. Register the webhook with the PSP:
-   - Stripe: endpoint `https://<store>/angeo-mcp-checkout/webhook/stripe`, event `checkout.session.completed`; paste the signing secret into config.
-   - Mollie: nothing to register — the webhook URL is attached to every link automatically.
-   - Adyen: standard webhook to `https://<store>/angeo-mcp-checkout/webhook/adyen` with an HMAC key; paste the key (hex) into config.
-4. Test with the PSP's test credentials before going live (Adyen additionally needs the live URL prefix for live mode).
+**Do I need this to appear in ChatGPT or Claude?**
+No. Discovery and transaction are separate problems. This closes the transaction loop once agents can already find you — start with an [AEO audit](https://angeo.dev/ai-magento-audit/) to see whether they can.
 
-Scope: the webhook marks orders paid; invoices, captures, and refunds are deliberately out of scope — pair with the PSP's official Magento integration if you need the full payment lifecycle. Zero-decimal currencies (JPY, KRW, ...) are rejected fail-closed by the Stripe/Adyen adapters in this release. PSP REST APIs evolve; the endpoints used are long-stable, but re-verify against the provider docs referenced in each adapter's docblock when upgrading.
+## The Angeo agentic stack
 
-Extensibility: additional PSPs can be added from any module by implementing `Angeo\McpCheckout\Api\PaymentLinkProviderInterface` and registering the adapter in the `ProviderPool` via `di.xml` — the same pattern as the MCP tool registry.
+MIT-licensed, no paid tier, no licence key.
 
-## GDPR notes
+| Layer | Module |
+| --- | --- |
+| Crawler access | [`module-robots-txt-aeo`](https://github.com/angeo-dev/module-robots-txt-aeo) |
+| Discovery files | [`module-llms-txt`](https://github.com/angeo-dev/module-llms-txt) |
+| Structured data | [`module-rich-data`](https://github.com/angeo-dev/module-rich-data) |
+| ChatGPT Shopping feed | [`module-openai-product-feed`](https://github.com/angeo-dev/module-openai-product-feed) |
+| Live agent access | [`module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) |
+| **Agent checkout** | **`module-mcp-checkout`** ← you are here |
+| UCP profile | [`module-ucp`](https://github.com/angeo-dev/module-ucp) · [`module-ucp-catalog`](https://github.com/angeo-dev/module-ucp-catalog) |
+| Measurement | [`module-aeo-audit`](https://github.com/angeo-dev/module-aeo-audit) |
 
-This module is built data-minimal by default; here is the processing map a merchant needs for their records (Art. 30) and privacy policy:
+All thirteen modules: <https://angeo.dev/modules/>
 
-- **What the PSP receives**: amount, currency, and the order increment id (as reference/description). The customer email is forwarded **only** if the merchant enables the explicit opt-in (for the PSP's receipt flow; Mollie payment links take no email at all). Name, address, and cart contents are never sent.
-- **What the chat/agent sees**: the opaque payment URL and the order number — no payment credentials, ever. The tool description instructs the agent to refuse card data in conversation.
-- **Roles**: the merchant is the controller; Stripe/Mollie/Adyen act per their own DPAs (processor or independent controller depending on the service — link their DPAs from your privacy policy).
-- **Audit log**: `angeo_mcp_order_log` stores the client IP for rate limiting and fraud prevention (legitimate interest, Art. 6(1)(f)); rows are pruned after 7 days by cron. Note that for cloud-hosted agents the IP identifies the AI provider's egress pool, not the person.
-- **Order status history** comments contain no personal data beyond what the sales order itself already holds; erasure requests are handled through standard Magento order anonymization procedures.
-- **Retention alignment**: unpaid pay-by-link orders are cancelled by the cleanup cron, so abandoned agent checkouts don't accumulate personal data indefinitely.
+## Support
 
-This is engineering documentation, not legal advice — have your DPO or counsel review the privacy-policy wording.
-
-## Requirements
-
-- PHP 8.1–8.4 (matches `module-mcp-server`)
-- Magento Open Source / Adobe Commerce 2.4.6+
-- `angeo/module-mcp-server` ^1.1
+Issues and feature requests: [GitHub Issues](https://github.com/angeo-dev/module-mcp-checkout/issues).
+Security reports: [SECURITY.md](SECURITY.md) — not a public issue.
+Implementation and audits: <info@angeo.dev>
 
 ## License
 

@@ -8,13 +8,12 @@ declare(strict_types=1);
 namespace Angeo\McpCheckout\Model\Tool;
 
 use Angeo\McpCheckout\Model\Config;
-use Angeo\McpServer\Api\ToolAnnotationsInterface;
 use Magento\Quote\Api\Data\AddressInterfaceFactory;
 use Magento\Quote\Api\GuestShipmentEstimationInterface;
 use Magento\Store\Api\Data\StoreInterface;
 use Psr\Log\LoggerInterface;
 
-class GetShippingMethods extends AbstractTool implements ToolAnnotationsInterface
+class GetShippingMethods extends AbstractTool
 {
     public function __construct(
         Config $config,
@@ -30,21 +29,11 @@ class GetShippingMethods extends AbstractTool implements ToolAnnotationsInterfac
         return 'get_shipping_methods';
     }
 
-    /**
-     * MCP ToolAnnotations: rate estimation computes against the provided
-     * address without persisting anything on the quote — observably read-only.
-     */
-    public function getAnnotations(): array
-    {
-        return ['readOnlyHint' => true, 'openWorldHint' => false];
-    }
-
     public function getDescription(): string
     {
-        return 'Estimate available shipping methods and their cost for a cart, given a destination '
-            . 'country and postcode. Returns carrier_code and method_code pairs that must be passed '
-            . 'to set_shipping_information. Call this after the cart is complete and before setting '
-            . 'the shipping address.';
+        return 'Get the real shipping options and their costs for a cart, given a destination country and postcode.'
+            . "\n\n"
+            . 'USE THIS once the cart is complete and you know where the user wants it delivered. Returns carrier_code and method_code pairs that must be passed to set_shipping_information. Never guess or invent shipping prices — always quote from this tool.';
     }
 
     public function getInputSchema(): array
@@ -135,6 +124,23 @@ class GetShippingMethods extends AbstractTool implements ToolAnnotationsInterfac
         return [
             'shipping_methods' => $result,
             'next_step' => 'Pick one method and call set_shipping_information with its carrier_code and method_code.',
+        ];
+    }
+
+    /**
+     * MCP behavioural hints. These MUST match actual behaviour — Anthropic's
+     * Software Directory Policy requires descriptions and hints to reflect what
+     * the tool really does, and clients use destructiveHint to decide whether to
+     * ask the user for confirmation.
+     */
+    public function getAnnotations(): array
+    {
+        return [
+            'title'           => 'Get shipping methods',
+            'readOnlyHint'    => true,
+            'destructiveHint' => false,
+            'idempotentHint'  => true,
+            'openWorldHint'   => false,
         ];
     }
 }

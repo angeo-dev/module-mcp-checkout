@@ -1,25 +1,35 @@
 {
     "name": "angeo/module-mcp-checkout",
-    "description": "Guest cart and checkout MCP tools for Magento 2. Adds create_cart, add_to_cart, get_cart, get_shipping_methods, set_shipping_information and place_order to the Angeo MCP Server, letting AI agents (Claude and other MCP clients) complete a full discovery-to-order flow with hard server-side guardrails.",
+    "description": "Guest cart and checkout MCP tools for Magento 2. Adds create_cart, add_to_cart, get_cart, get_shipping_methods, set_shipping_information and place_order to the Angeo MCP Server, letting AI agents (Claude and other MCP clients) complete a full discovery-to-order flow with hard server-side guardrails and PCI-safe pay-by-link (Stripe, Mollie, Adyen).",
     "type": "magento2-module",
     "license": "MIT",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "keywords": [
         "magento2",
         "mcp",
         "model-context-protocol",
         "agentic-commerce",
         "ai-agents",
+        "aeo",
         "claude",
+        "chatgpt",
+        "gemini",
         "checkout",
+        "pay-by-link",
         "adobe-commerce"
     ],
+    "homepage": "https://angeo.dev/modules/mcp-checkout/",
     "authors": [
         {
             "name": "Ievgenii Gryshkun",
             "homepage": "https://angeo.dev"
         }
     ],
+    "support": {
+        "issues": "https://github.com/angeo-dev/module-mcp-checkout/issues",
+        "source": "https://github.com/angeo-dev/module-mcp-checkout",
+        "email": "info@angeo.dev"
+    },
     "require": {
         "php": "~8.1.0||~8.2.0||~8.3.0||~8.4.0",
         "angeo/module-mcp-server": "^1.1",
@@ -36,12 +46,25 @@
         "magento/module-configurable-product": ">=100.4.6 <101",
         "magento/module-grouped-product": ">=100.4.6 <101"
     },
+    "require-dev": {
+        "phpunit/phpunit": "^9.6"
+    },
+    "suggest": {
+        "angeo/module-ucp": "Publish a /.well-known/ucp profile so UCP-compliant agents discover the checkout binding",
+        "angeo/module-llms-txt": "Generate llms.txt discovery files that point agents at the MCP endpoint",
+        "angeo/module-aeo-audit": "Score whether the store is actually visible to AI shopping agents"
+    },
     "autoload": {
         "files": [
             "registration.php"
         ],
         "psr-4": {
             "Angeo\\McpCheckout\\": ""
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Angeo\\McpCheckout\\Test\\": "Test/"
         }
     }
 }

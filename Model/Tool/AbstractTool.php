@@ -8,6 +8,7 @@ declare(strict_types=1);
 namespace Angeo\McpCheckout\Model\Tool;
 
 use Angeo\McpCheckout\Model\Config;
+use Angeo\McpServer\Api\ToolAnnotationsInterface;
 use Angeo\McpServer\Api\ToolInterface;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Exception\NoSuchEntityException;
@@ -29,7 +30,7 @@ use Psr\Log\LoggerInterface;
  * is off these tools disappear from tools/list entirely instead of failing
  * at call time.
  */
-abstract class AbstractTool implements ToolInterface
+abstract class AbstractTool implements ToolInterface, ToolAnnotationsInterface
 {
     public function __construct(
         protected readonly Config $config,

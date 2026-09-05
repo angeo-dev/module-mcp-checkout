@@ -9,20 +9,47 @@ namespace Angeo\McpCheckout\Model\Tool;
 
 use Angeo\McpCheckout\Model\CartResolver;
 use Angeo\McpCheckout\Model\Config;
-use Angeo\McpServer\Api\ToolAnnotationsInterface;
+use Angeo\McpCheckout\Model\GuardrailValidator;
 use Angeo\McpCheckout\Model\OrderRateLimiter;
-use Magento\Checkout\Api\GuestPaymentInformationManagementInterface;
-use Magento\Framework\HTTP\PhpEnvironment\RemoteAddress;
 use Angeo\McpCheckout\Model\PayLink\PaymentLinkService;
 use Angeo\McpCheckout\Model\PayLink\PaymentMethod as PayLinkMethod;
+use Magento\Checkout\Api\GuestPaymentInformationManagementInterface;
+use Magento\Framework\HTTP\PhpEnvironment\RemoteAddress;
 use Magento\Quote\Api\Data\CartInterface;
 use Magento\Quote\Api\Data\PaymentInterfaceFactory;
+use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
 use Magento\Store\Api\Data\StoreInterface;
 use Psr\Log\LoggerInterface;
 
-class PlaceOrder extends AbstractTool implements ToolAnnotationsInterface
+/**
+ * ENFORCEMENT MODEL (1.1.0). The checks in this class are a fast, agent-readable
+ * pre-flight: they exist so the model gets a specific, recoverable message
+ * before payment information is touched. They are NOT the security boundary.
+ *
+ * The boundary is Plugin\AgentOrderGuardrails, which re-runs the same
+ * GuardrailValidator and claims the rate-limit slot inside
+ * CartManagementInterface::placeOrder() — the one point every route to an order passes
+ * through, including Magento's own anonymous guest-cart REST endpoints. Skipping
+ * this tool does not skip the limits.
+ *
+ * RETRY MODEL (2.1.0). Agent clients retry tool calls as a matter of course, so
+ * a place_order whose response was lost to a timeout will come back. Two layers
+ * handle that. A duplicate order is impossible because the quote is deactivated
+ * once ordered and CartResolver refuses an inactive cart for mutation. On top of
+ * that, a retry that reaches an already-ordered cart resolves the original order
+ * from the audit log and returns it with already_placed = true, so the agent
+ * reports a clean success to the user rather than an error about a cart it can
+ * no longer inspect. That makes the call safe to retry without claiming MCP
+ * idempotency — a second cart holding the same items is still a second order.
+ *
+ * PAY BY LINK (2.0.0). When the order is placed with the paylink method, the
+ * PSP-hosted link is generated after placement and returned as payment_url. Link
+ * generation is fail-soft: the order already exists, so a PSP outage must never
+ * surface to the agent as a failed order.
+ */
+class PlaceOrder extends AbstractTool
 {
     public function __construct(
         Config $config,
@@ -31,6 +58,7 @@ class PlaceOrder extends AbstractTool implements ToolAnnotationsInterface
         private readonly PaymentInterfaceFactory $paymentFactory,
         private readonly CartResolver $cartResolver,
         private readonly OrderRateLimiter $rateLimiter,
+        private readonly GuardrailValidator $guardrailValidator,
         private readonly OrderRepositoryInterface $orderRepository,
         private readonly RemoteAddress $remoteAddress,
         private readonly PaymentLinkService $paymentLinkService
@@ -43,31 +71,15 @@ class PlaceOrder extends AbstractTool implements ToolAnnotationsInterface
         return 'place_order';
     }
 
-    /**
-     * MCP ToolAnnotations: creates a real, binding order — destructive per
-     * the MCP spec (irreversible from the agent's perspective). idempotentHint
-     * is honestly TRUE in this implementation: the quote_id claim guarantees
-     * that repeated calls for the same cart return the original order and
-     * never create a duplicate (see README "Idempotency & retries").
-     */
-    public function getAnnotations(): array
-    {
-        return [
-            'readOnlyHint' => false,
-            'destructiveHint' => true,
-            'idempotentHint' => true,
-            'openWorldHint' => false,
-        ];
-    }
-
     public function getDescription(): string
     {
-        return 'Place the order for a fully prepared guest cart (items added, shipping information set). '
-            . 'IMPORTANT: only call this after the user has explicitly confirmed the final total and '
-            . 'shipping details. This action creates a real order and cannot be undone by the agent. '
-            . 'Safe to retry: a repeat call for the same cart returns the existing order, never a duplicate. '
-            . 'If the response contains payment_url, show that link to the user so they can pay securely '
-            . 'on the payment provider\'s page — NEVER ask for card or bank details in the conversation.';
+        return 'Place the order for a fully prepared guest cart (items added, shipping information set).'
+            . "\n\n"
+            . 'IMPORTANT: this creates a REAL order and cannot be undone. Only call it after you have shown the user the final total and they have explicitly confirmed they want to place the order. Never call it speculatively or to "check" anything.'
+            . "\n\n"
+            . 'Safe to retry: if a call times out, calling it again for the same cart returns the order that was already placed rather than creating a second one.'
+            . "\n\n"
+            . 'Returns the order number and, where the store uses pay-by-link, a payment_url the user completes on the payment provider\'s own page. Show that link to the user. NEVER ask for card or bank details in the conversation.';
     }
 
     public function getInputSchema(): array
@@ -95,51 +107,48 @@ class PlaceOrder extends AbstractTool implements ToolAnnotationsInterface
         $cartId = (string)$args['cart_id'];
         $remoteIp = (string)($this->remoteAddress->getRemoteAddress() ?: 'unknown');
 
-        $quote = $this->cartResolver->getQuoteByMaskedId($cartId);
+        // Resolved without requiring an active cart, so a retry against an
+        // already-ordered cart can be answered with the original order rather
+        // than an error. Store binding and the guest-only check still apply.
+        $quote = $this->cartResolver->getQuoteByMaskedId($cartId, $storeId, false);
         $quoteId = (int)$quote->getId();
 
-        // Idempotency (fast path): if this cart already produced an order — e.g.
-        // a previous place_order succeeded but its response was lost and the
-        // agent is retrying — return that same order instead of creating a new
-        // one. Agent retries are normal MCP behaviour, so this must never mint
-        // a duplicate order.
         $existingOrderId = $this->rateLimiter->findOrderIdByQuoteId($quoteId);
         if ($existingOrderId !== null) {
             $order = $this->orderRepository->get($existingOrderId);
-            $storedLink = $order instanceof Order
-                ? $this->paymentLinkService->getExistingLink($order)
-                : null;
 
-            return $this->formatSuccess($order, $this->resolveEmail($quote), true, $storedLink, false);
+            return $this->formatSuccess(
+                $order,
+                $this->resolveEmail($quote),
+                true,
+                $this->paymentLinkService->getExistingLink($order),
+                false
+            );
+        }
+
+        // Ordered through some other route and therefore absent from the audit
+        // log: there is nothing to replay, and the cart cannot be reused.
+        if (!$quote->getIsActive()) {
+            throw new \InvalidArgumentException(sprintf(
+                'Cart "%s" has already been ordered and can no longer be used. '
+                . 'Call create_cart to start a new one.',
+                $cartId
+            ));
         }
 
         // Guardrail 0: never try to place an order for an empty cart.
-        if ($quote->getItemsCount() === null || (int)$quote->getItemsCount() === 0
-            || $quote->getAllVisibleItems() === []
-        ) {
+        if ($quote->getAllVisibleItems() === []) {
             throw new \InvalidArgumentException(
                 'The cart is empty. Add at least one item with add_to_cart before placing the order.'
             );
         }
 
-        // Guardrail 1: rate limits (global + per client key).
+        // Pre-flight 1: rate limits. Advisory read — the slot is actually
+        // claimed by the guardrail plugin, atomically, further down the stack.
         $this->rateLimiter->assertAllowed($remoteIp, $storeId);
 
-        // Guardrail 2: order total cap, re-checked at the last possible moment.
-        $maxTotal = $this->config->getMaxOrderTotal($storeId);
-        $grandTotal = (float)$quote->getGrandTotal();
-        if ($maxTotal > 0 && $grandTotal > $maxTotal) {
-            throw new \InvalidArgumentException(sprintf(
-                'The order total %s %s exceeds the %s %s limit for agent orders. '
-                . 'Remove items or reduce quantities, then try again.',
-                number_format($grandTotal, 2),
-                (string)$quote->getQuoteCurrencyCode(),
-                number_format($maxTotal, 2),
-                (string)$quote->getQuoteCurrencyCode()
-            ));
-        }
-
-        // Guardrail 3: payment method whitelist.
+        // Pre-flight 2: payment method whitelist, resolved before validation so
+        // the default-to-first-allowed behaviour stays observable to the agent.
         $allowed = $this->config->getAllowedPaymentMethods($storeId);
         if ($allowed === []) {
             throw new \InvalidArgumentException(
@@ -147,13 +156,11 @@ class PlaceOrder extends AbstractTool implements ToolAnnotationsInterface
             );
         }
         $methodCode = trim((string)($args['payment_method'] ?? '')) ?: $allowed[0];
-        if (!in_array($methodCode, $allowed, true)) {
-            throw new \InvalidArgumentException(sprintf(
-                'Payment method "%s" is not allowed for agent orders. Allowed: %s.',
-                $methodCode,
-                implode(', ', $allowed)
-            ));
-        }
+
+        // Pre-flight 3: total cap against final totals (shipping and tax
+        // included), quantity and line-item caps, destination country, and the
+        // payment method.
+        $this->guardrailValidator->validate($quote, $storeId, $methodCode);
 
         // Email must have been provided in set_shipping_information.
         $email = $this->resolveEmail($quote);
@@ -163,100 +170,79 @@ class PlaceOrder extends AbstractTool implements ToolAnnotationsInterface
             );
         }
 
-        // Idempotency (write path): claim this quote BEFORE placing the order.
-        // If the claim fails, a concurrent place_order for the same cart won
-        // the race — resolve and return its order rather than placing a second.
-        if (!$this->rateLimiter->claimQuote($remoteIp, $quoteId)) {
-            $concurrentOrderId = $this->rateLimiter->findOrderIdByQuoteId($quoteId);
-            if ($concurrentOrderId !== null) {
-                $order = $this->orderRepository->get($concurrentOrderId);
-                $storedLink = $order instanceof Order
-                    ? $this->paymentLinkService->getExistingLink($order)
-                    : null;
+        $payment = $this->paymentFactory->create();
+        $payment->setMethod($methodCode);
 
-                return $this->formatSuccess($order, $email, true, $storedLink, false);
-            }
-
-            // Claimed but not yet finalized by the other request: tell the agent
-            // to retry shortly rather than risk a duplicate.
-            throw new \InvalidArgumentException(
-                'This order is already being placed. Wait a moment and call get_cart to check, '
-                . 'or retry place_order once — it will return the existing order rather than duplicate it.'
-            );
-        }
-
-        try {
-            $payment = $this->paymentFactory->create();
-            $payment->setMethod($methodCode);
-
-            $orderId = (int)$this->paymentInformationManagement->savePaymentInformationAndPlaceOrder(
-                $cartId,
-                $email,
-                $payment
-            );
-        } catch (\Throwable $e) {
-            // Placement failed: release the claim so a legitimate retry is not
-            // permanently blocked, then let AbstractTool map the error.
-            $this->rateLimiter->releaseClaim($quoteId);
-
-            throw $e;
-        }
-
-        // Order exists from here on; attach the real id to the idempotency row.
-        $this->rateLimiter->finalizeOrder($quoteId, $orderId);
+        // Rate-limit reservation, order tagging and the audit row all happen
+        // inside Plugin\AgentOrderGuardrails, on the far side of this call.
+        $orderId = (int)$this->paymentInformationManagement->savePaymentInformationAndPlaceOrder(
+            $cartId,
+            $email,
+            $payment
+        );
 
         $order = $this->orderRepository->get($orderId);
 
-        // Pay-by-link: for the paylink method, generate the PSP-hosted link.
-        // Fail-soft — the order already exists; a link failure must not surface
-        // as a failed order to the agent.
-        $payLink = null;
-        $payLinkFailed = false;
-        if ($methodCode === PayLinkMethod::CODE && $this->config->isPayLinkEnabled($storeId)) {
-            try {
-                $payLink = $this->paymentLinkService->createForOrder($order, $email);
-            } catch (\Throwable $e) {
-                $payLinkFailed = true;
-                $this->logger->error(sprintf(
-                    '[Angeo_McpCheckout] Payment link creation failed for order #%s: %s',
-                    $order->getIncrementId(),
-                    $e->getMessage()
-                ));
-                if ($order instanceof Order) {
-                    $order->addCommentToStatusHistory(
-                        'Pay-by-link generation FAILED after order placement; '
-                        . 'the customer was told the store will follow up with payment instructions.',
-                        false,
-                        false
-                    );
-                    $this->orderRepository->save($order);
-                }
-            }
-        }
-
-        if ($order instanceof Order) {
-            $order->addCommentToStatusHistory(
-                sprintf('Order placed by an AI agent via MCP (Angeo_McpCheckout, IP: %s).', $remoteIp),
-                false,
-                false
-            );
-            $this->orderRepository->save($order);
-        }
+        [$payLink, $payLinkFailed] = $this->generatePayLink($order, $methodCode, $storeId, $email);
 
         $this->logger->info(sprintf(
-            '[Angeo_McpCheckout] Agent order placed: #%s, total %s %s, IP %s',
+            '[Angeo_McpCheckout] Agent order placed: #%s, total %s %s',
             $order->getIncrementId(),
             $order->getGrandTotal(),
-            $order->getOrderCurrencyCode(),
-            $remoteIp
+            $order->getOrderCurrencyCode()
         ));
 
         return $this->formatSuccess($order, $email, false, $payLink, $payLinkFailed);
     }
 
     /**
-     * Reads the customer email set on the cart during set_shipping_information.
+     * Fail-soft pay-by-link generation. The order exists by the time this runs,
+     * so a PSP failure is recorded on the order and reported to the agent as a
+     * follow-up instruction — never as a failed order.
+     *
+     * @return array{0: array{url: string, expires_at: string, provider: string}|null, 1: bool}
      */
+    private function generatePayLink(
+        OrderInterface $order,
+        string $methodCode,
+        int $storeId,
+        string $email
+    ): array {
+        if ($methodCode !== PayLinkMethod::CODE || !$this->config->isPayLinkEnabled($storeId)) {
+            return [null, false];
+        }
+
+        try {
+            return [$this->paymentLinkService->createForOrder($order, $email), false];
+        } catch (\Throwable $e) {
+            $this->logger->error(sprintf(
+                '[Angeo_McpCheckout] Payment link creation failed for order #%s: %s',
+                $order->getIncrementId(),
+                $e->getMessage()
+            ), ['exception' => $e]);
+
+            try {
+                if ($order instanceof Order) {
+                    $order->addCommentToStatusHistory(
+                        'Pay-by-link generation FAILED after order placement; the customer was told '
+                        . 'the store will follow up with payment instructions.',
+                        false,
+                        false
+                    );
+                    $this->orderRepository->save($order);
+                }
+            } catch (\Throwable $commentFailed) {
+                $this->logger->warning(sprintf(
+                    '[Angeo_McpCheckout] Could not record the pay-by-link failure on order #%s: %s',
+                    $order->getIncrementId(),
+                    $commentFailed->getMessage()
+                ));
+            }
+
+            return [null, true];
+        }
+    }
+
     private function resolveEmail(CartInterface $quote): string
     {
         return (string)($quote->getBillingAddress()?->getEmail()
@@ -265,14 +251,14 @@ class PlaceOrder extends AbstractTool implements ToolAnnotationsInterface
 
     /**
      * Builds the place_order success payload. Shared by the fresh-order path and
-     * the idempotent replay paths so a retry is byte-for-byte consistent with
-     * the original response (aside from the replayed flag).
+     * the replay path, so a retry is consistent with the original response aside
+     * from the already_placed flag.
      *
      * @param array{url: string, expires_at: string, provider: string}|null $payLink
      * @return array<string, mixed>
      */
     private function formatSuccess(
-        Order $order,
+        OrderInterface $order,
         string $email,
         bool $replayed,
         ?array $payLink = null,
@@ -331,5 +317,28 @@ class PlaceOrder extends AbstractTool implements ToolAnnotationsInterface
             );
 
         return $result;
+    }
+
+    /**
+     * MCP behavioural hints. These MUST match actual behaviour — Anthropic's
+     * Software Directory Policy requires descriptions and hints to reflect what
+     * the tool really does, and clients use destructiveHint to decide whether to
+     * ask the user for confirmation.
+     *
+     * idempotentHint stays FALSE: retrying the same cart is safe and returns the
+     * original order, but the tool is not idempotent over its arguments in
+     * general — a different cart holding the same items is a second, intended
+     * order. openWorldHint is TRUE because placing the order may call out to an
+     * external payment provider to mint the pay-by-link.
+     */
+    public function getAnnotations(): array
+    {
+        return [
+            'title'           => 'Place order',
+            'readOnlyHint'    => false,
+            'destructiveHint' => true,
+            'idempotentHint'  => false,
+            'openWorldHint'   => true,
+        ];
     }
 }

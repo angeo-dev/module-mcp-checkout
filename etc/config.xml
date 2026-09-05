@@ -20,7 +20,7 @@
                 <allowed_countries>NL</allowed_countries>
             </shipping>
             <cleanup>
-                <enabled>1</enabled>
+                <enabled>0</enabled>
                 <order_age_hours>24</order_age_hours>
             </cleanup>
             <paylink>
@@ -37,7 +37,7 @@
                 <active>0</active>
                 <model>Angeo\McpCheckout\Model\PayLink\PaymentMethod</model>
                 <title>Pay by secure payment link</title>
-                <!-- pending_payment so the cleanup cron cancels never-paid orders -->
+                <!-- pending_payment: the order waits for the PSP webhook -->
                 <order_status>pending_payment</order_status>
                 <group>offline</group>
                 <can_use_internal>1</can_use_internal>

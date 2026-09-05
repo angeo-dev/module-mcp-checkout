@@ -8,33 +8,48 @@ declare(strict_types=1);
 namespace Angeo\McpCheckout\Model;
 
 use Magento\Framework\App\ResourceConnection;
-use Magento\Framework\Exception\AlreadyExistsException;
 
 /**
  * Database-backed rate limiter for agent-placed orders.
  *
- * DESIGN NOTE (important): Claude and other cloud MCP clients connect from a
- * small pool of provider egress IPs, NOT from end-user devices. A strict
- * per-IP cap would therefore throttle *all* users of a public demo behind one
- * bucket. So:
+ * CONCURRENCY (1.1.0): the previous check-then-act pair — COUNT(*) before the
+ * order, INSERT after it — failed open whenever calls overlapped, because every
+ * concurrent request read the same pre-order count. MCP clients issue tool calls
+ * concurrently by default, so this was reachable in normal operation, not only
+ * under attack.
+ *
+ * The slot is now RESERVED before the slow operation and confirmed or released
+ * afterwards, and admission is decided by rank rather than by a prior count:
+ *
+ *   1. INSERT a reservation row (order_id = 0);
+ *   2. count in-window rows with entity_id <= the reservation's own id;
+ *   3. that count IS the reservation's position in the queue — if it exceeds the
+ *      limit, the reservation is released and the order is refused.
+ *
+ * Because each request ranks itself against its own auto-increment id, N
+ * simultaneous reservations get N distinct ranks and exactly `limit` of them are
+ * admitted, with no lock, no gap lock and no deadlock surface. Released
+ * reservations are deleted, so they do not consume rank for later callers.
+ *
+ * DESIGN NOTE: Claude and other cloud MCP clients connect from a small pool of
+ * provider egress IPs, NOT from end-user devices. A strict per-IP cap would
+ * therefore throttle *all* users of a public deployment behind one bucket. So:
  *   - the GLOBAL orders/hour cap is the primary safety valve;
  *   - the per-IP cap is a secondary abuse brake, defaulted loosely and meant
  *     mainly for direct (non-cloud) callers hitting the endpoint.
- * Tune both in admin per deployment.
+ * The per-IP value is also only as trustworthy as the store's proxy
+ * configuration — see README, "Rate limits".
  *
  * A plain table (not the cache backend) keeps counting transaction-safe on
  * shared hosting (open_basedir-safe) and doubles as an audit trail plus the
  * cleanup cron source.
- *
- * IDEMPOTENCY: the table also serves as the idempotency store for place_order.
- * A row is claimed by quote_id BEFORE the order is created; the unique key on
- * quote_id means a concurrent or repeated place_order for the same cart cannot
- * insert a second row, and therefore cannot create a second order. See
- * claimQuote()/finalizeOrder()/findOrderIdByQuoteId().
  */
 class OrderRateLimiter
 {
     public const TABLE = 'angeo_mcp_order_log';
+
+    /** Reservation placeholder until the order id is known. */
+    private const PENDING = 0;
 
     public function __construct(
         private readonly ResourceConnection $resource,
@@ -43,135 +58,177 @@ class OrderRateLimiter
     }
 
     /**
-     * @throws \InvalidArgumentException When a configured limit is hit.
+     * Advisory pre-check, used by the place_order tool so the agent gets a clear
+     * message before payment information is touched.
      *
-     * Counts every row in the last hour, including in-flight idempotency claims
-     * (order_id NULL). That is intentional: a claim is an order attempt and
-     * should count toward the cap. Orphaned claims are pruned by the cleanup
-     * cron, so any transient over-count is short-lived.
+     * NOT authoritative: it is a plain read and races under concurrency by
+     * design. Admission is decided by reserve(), which the guardrail plugin
+     * calls on every path into CartManagementInterface::placeOrder().
+     *
+     * @throws \InvalidArgumentException When a configured limit is already hit.
      */
     public function assertAllowed(string $remoteIp, ?int $storeId = null): void
     {
         $connection = $this->resource->getConnection();
         $table = $this->resource->getTableName(self::TABLE);
-        $oneHourAgo = gmdate('Y-m-d H:i:s', time() - 3600);
+        $windowStart = $this->windowStart();
 
         $globalLimit = $this->config->getOrdersPerHour($storeId);
         if ($globalLimit > 0) {
-            $globalCount = (int)$connection->fetchOne(
-                $connection->select()
-                    ->from($table, 'COUNT(*)')
-                    ->where('created_at >= ?', $oneHourAgo)
-            );
-            if ($globalCount >= $globalLimit) {
-                throw new \InvalidArgumentException(
-                    'The store has reached its hourly limit for agent-placed orders. Please try again later.'
-                );
+            $select = $connection->select()
+                ->from($table, 'COUNT(*)')
+                ->where('created_at >= ?', $windowStart);
+            if ($storeId !== null) {
+                $select->where('store_id = ?', $storeId);
+            }
+            if ((int)$connection->fetchOne($select) >= $globalLimit) {
+                throw new \InvalidArgumentException($this->globalLimitMessage());
             }
         }
 
         $ipLimit = $this->config->getOrdersPerHourPerIp($storeId);
         if ($ipLimit > 0) {
-            $ipCount = (int)$connection->fetchOne(
+            $select = $connection->select()
+                ->from($table, 'COUNT(*)')
+                ->where('created_at >= ?', $windowStart)
+                ->where('remote_ip = ?', $this->normaliseIp($remoteIp));
+            if ($storeId !== null) {
+                $select->where('store_id = ?', $storeId);
+            }
+            if ((int)$connection->fetchOne($select) >= $ipLimit) {
+                throw new \InvalidArgumentException($this->ipLimitMessage());
+            }
+        }
+    }
+
+    /**
+     * Claim a slot before the order is placed. Authoritative.
+     *
+     * @return int Reservation id, to be passed to confirm() or release().
+     * @throws \InvalidArgumentException When a configured limit is hit.
+     */
+    public function reserve(string $remoteIp, int $storeId): int
+    {
+        $connection = $this->resource->getConnection();
+        $table = $this->resource->getTableName(self::TABLE);
+        $remoteIp = $this->normaliseIp($remoteIp);
+
+        $connection->insert($table, [
+            'remote_ip' => $remoteIp,
+            'store_id' => $storeId,
+            'order_id' => self::PENDING,
+            'quote_id' => self::PENDING,
+            'created_at' => gmdate('Y-m-d H:i:s'),
+        ]);
+        $reservationId = (int)$connection->lastInsertId($table);
+
+        $windowStart = $this->windowStart();
+
+        $globalLimit = $this->config->getOrdersPerHour($storeId);
+        if ($globalLimit > 0) {
+            $rank = (int)$connection->fetchOne(
                 $connection->select()
                     ->from($table, 'COUNT(*)')
-                    ->where('created_at >= ?', $oneHourAgo)
-                    ->where('remote_ip = ?', substr($remoteIp, 0, 45))
+                    ->where('created_at >= ?', $windowStart)
+                    ->where('store_id = ?', $storeId)
+                    ->where('entity_id <= ?', $reservationId)
             );
-            if ($ipCount >= $ipLimit) {
-                throw new \InvalidArgumentException(
-                    'This connection has reached its hourly order limit. Please try again later.'
-                );
+            if ($rank > $globalLimit) {
+                $this->release($reservationId);
+
+                throw new \InvalidArgumentException($this->globalLimitMessage());
             }
         }
+
+        $ipLimit = $this->config->getOrdersPerHourPerIp($storeId);
+        if ($ipLimit > 0) {
+            $rank = (int)$connection->fetchOne(
+                $connection->select()
+                    ->from($table, 'COUNT(*)')
+                    ->where('created_at >= ?', $windowStart)
+                    ->where('store_id = ?', $storeId)
+                    ->where('remote_ip = ?', $remoteIp)
+                    ->where('entity_id <= ?', $reservationId)
+            );
+            if ($rank > $ipLimit) {
+                $this->release($reservationId);
+
+                throw new \InvalidArgumentException($this->ipLimitMessage());
+            }
+        }
+
+        return $reservationId;
     }
 
     /**
-     * Idempotency guard, phase 1 (before the order is placed).
-     *
-     * Atomically claims this quote by inserting an order-log row with a null
-     * order_id. Returns true if the claim succeeded (this call owns the order
-     * placement). Returns false if the quote was already claimed — i.e. a
-     * previous or concurrent place_order already ran for this cart — in which
-     * case the caller must NOT place a second order and should instead resolve
-     * the existing order via findOrderIdByQuoteId().
-     *
-     * The unique key on quote_id makes this race-safe: two parallel retries
-     * both attempt the insert, exactly one wins, the other gets a duplicate
-     * and returns false.
+     * Turn a reservation into an audit row once the order exists.
+     * Never allowed to fail the request: the money has already moved.
      */
-    public function claimQuote(string $remoteIp, int $quoteId): bool
+    public function confirm(int $reservationId, int $orderId, int $quoteId): void
     {
-        try {
-            $this->resource->getConnection()->insert(
-                $this->resource->getTableName(self::TABLE),
-                [
-                    'remote_ip' => substr($remoteIp, 0, 45),
-                    'order_id' => null,
-                    'quote_id' => $quoteId,
-                    'created_at' => gmdate('Y-m-d H:i:s'),
-                ]
-            );
-
-            return true;
-        } catch (AlreadyExistsException $e) {
-            return false;
-        } catch (\Exception $e) {
-            // Zend/PDO duplicate-key errors surface as a generic exception on
-            // some platforms; treat SQLSTATE 23000 as "already claimed" too.
-            if (str_contains($e->getMessage(), 'Duplicate entry')
-                || str_contains($e->getMessage(), 'SQLSTATE[23000]')
-            ) {
-                return false;
-            }
-
-            throw $e;
-        }
-    }
-
-    /**
-     * Idempotency guard, phase 2 (after the order is placed): attach the real
-     * order_id to the row claimed in phase 1.
-     */
-    public function finalizeOrder(int $quoteId, int $orderId): void
-    {
-        $this->resource->getConnection()->update(
+        $connection = $this->resource->getConnection();
+        $connection->update(
             $this->resource->getTableName(self::TABLE),
-            ['order_id' => $orderId],
-            ['quote_id = ?' => $quoteId]
+            ['order_id' => $orderId, 'quote_id' => $quoteId],
+            ['entity_id = ?' => $reservationId]
+        );
+    }
+
+    /** Give the slot back when the order was not placed. */
+    public function release(int $reservationId): void
+    {
+        $connection = $this->resource->getConnection();
+        $connection->delete(
+            $this->resource->getTableName(self::TABLE),
+            ['entity_id = ?' => $reservationId, 'order_id = ?' => self::PENDING]
         );
     }
 
     /**
-     * Releases a claim made in phase 1 when order placement failed, so a later
-     * legitimate retry of the same cart is not permanently blocked. Only rows
-     * that never received an order_id are removed.
-     */
-    public function releaseClaim(int $quoteId): void
-    {
-        $this->resource->getConnection()->delete(
-            $this->resource->getTableName(self::TABLE),
-            ['quote_id = ?' => $quoteId, 'order_id IS NULL']
-        );
-    }
-
-    /**
-     * Returns the order_id previously recorded for this quote, or null if the
-     * quote was never successfully turned into an order. Used to make
-     * place_order idempotent: a retry returns the original order instead of
-     * creating a new one.
+     * Order id previously confirmed for this quote, or null.
+     *
+     * Restores the 2.0.0 replay behaviour on top of the 1.1.0 reservation
+     * model: confirm() writes the quote id onto the audit row, so a repeated
+     * place_order for a cart that already produced an order can return that
+     * order instead of a bare "this cart has already been ordered" refusal.
+     * Reservations (order_id = 0, quote_id = 0) are excluded.
      */
     public function findOrderIdByQuoteId(int $quoteId): ?int
     {
+        if ($quoteId <= 0) {
+            return null;
+        }
+
         $connection = $this->resource->getConnection();
         $orderId = $connection->fetchOne(
             $connection->select()
                 ->from($this->resource->getTableName(self::TABLE), 'order_id')
                 ->where('quote_id = ?', $quoteId)
-                ->where('order_id IS NOT NULL')
+                ->where('order_id > ?', self::PENDING)
+                ->order('entity_id ASC')
                 ->limit(1)
         );
 
         return $orderId !== false && $orderId !== null ? (int)$orderId : null;
+    }
+
+    private function windowStart(): string
+    {
+        return gmdate('Y-m-d H:i:s', time() - 3600);
+    }
+
+    private function normaliseIp(string $remoteIp): string
+    {
+        return substr($remoteIp, 0, 45);
+    }
+
+    private function globalLimitMessage(): string
+    {
+        return 'The store has reached its hourly limit for agent-placed orders. Please try again later.';
+    }
+
+    private function ipLimitMessage(): string
+    {
+        return 'This connection has reached its hourly order limit. Please try again later.';
     }
 }

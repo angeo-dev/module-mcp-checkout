@@ -29,9 +29,15 @@ interface PaymentLinkProviderInterface
      *     currency: string,
      *     reference: string,
      *     expires_at: int,
+     *     return_url: string,
+     *     webhook_url: string,
      *     email?: string
      * } $context amount in major units; reference is the order increment id;
-     *            expires_at is a UNIX timestamp (UTC)
+     *            expires_at is a UNIX timestamp (UTC); return_url is the store
+     *            base URL the shopper lands on after paying; webhook_url is this
+     *            module's endpoint for the provider code, used by PSPs that take
+     *            a per-link callback (Mollie) and ignored by PSPs configured
+     *            with a dashboard-level webhook (Stripe, Adyen)
      * @return array{url: string, expires_at: string} expires_at as ISO 8601 UTC
      * @throws \RuntimeException when the PSP call fails or is misconfigured
      */

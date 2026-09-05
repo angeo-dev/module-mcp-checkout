@@ -8,6 +8,7 @@ declare(strict_types=1);
 namespace Angeo\McpCheckout\Model\PayLink;
 
 use Angeo\McpCheckout\Model\Config;
+use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
 use Magento\Store\Model\StoreManagerInterface;
@@ -47,7 +48,7 @@ class PaymentLinkService
      *
      * @return array{url: string, expires_at: string, provider: string}|null
      */
-    public function getExistingLink(Order $order): ?array
+    public function getExistingLink(OrderInterface $order): ?array
     {
         $payment = $order->getPayment();
         if ($payment === null) {
@@ -72,7 +73,7 @@ class PaymentLinkService
      * @return array{url: string, expires_at: string, provider: string}
      * @throws \RuntimeException on PSP/config failure (caller handles fail-soft)
      */
-    public function createForOrder(Order $order, ?string $customerEmail = null): array
+    public function createForOrder(OrderInterface $order, ?string $customerEmail = null): array
     {
         $storeId = (int)$order->getStoreId();
         $providerCode = $this->config->getPayLinkProvider($storeId);
@@ -102,16 +103,18 @@ class PaymentLinkService
             $payment->setAdditionalInformation(self::INFO_KEY_PROVIDER, $providerCode);
         }
 
-        $order->addCommentToStatusHistory(
-            sprintf(
-                'Pay-by-link generated via %s, expires %s. The customer pays on the PSP-hosted page; '
-                . 'no card data passes through Magento or the AI agent.',
-                $providerCode,
-                $link['expires_at']
-            ),
-            false,
-            false
-        );
+        if ($order instanceof Order) {
+            $order->addCommentToStatusHistory(
+                sprintf(
+                    'Pay-by-link generated via %s, expires %s. The customer pays on the PSP-hosted page; '
+                    . 'no card data passes through Magento or the AI agent.',
+                    $providerCode,
+                    $link['expires_at']
+                ),
+                false,
+                false
+            );
+        }
         $this->orderRepository->save($order);
 
         $this->logger->info(sprintf(

@@ -10,19 +10,41 @@ namespace Angeo\McpCheckout\Model\Tool;
 use Angeo\McpCheckout\Model\CartFormatter;
 use Angeo\McpCheckout\Model\CartResolver;
 use Angeo\McpCheckout\Model\Config;
-use Angeo\McpServer\Api\ToolAnnotationsInterface;
+use Angeo\McpCheckout\Model\GuardrailValidator;
+use Magento\Catalog\Api\Data\ProductInterface;
 use Magento\Catalog\Api\ProductRepositoryInterface;
 use Magento\ConfigurableProduct\Model\Product\Type\Configurable;
 use Magento\Framework\DataObject;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\GroupedProduct\Model\Product\Type\Grouped;
 use Magento\Quote\Api\CartRepositoryInterface;
+use Magento\Quote\Api\Data\CartInterface;
 use Magento\Quote\Api\Data\CartItemInterfaceFactory;
 use Magento\Quote\Api\GuestCartItemRepositoryInterface;
 use Magento\Store\Api\Data\StoreInterface;
 use Psr\Log\LoggerInterface;
 
-class AddToCart extends AbstractTool implements ToolAnnotationsInterface
+/**
+ * Adds a product to an agent cart.
+ *
+ * Two things are happening here and they are worth separating.
+ *
+ * PRODUCT TYPES (2.0.0). Simple, virtual and configurable products are
+ * supported. A configurable can be bought either by its exact variant SKU — in
+ * which case the parent is added with a derived super_attribute buy request, so
+ * the cart line shows a proper configurable selection — or by the parent SKU
+ * plus an options map. Grouped products fail with the component SKUs to add
+ * instead; bundle and downloadable are out of scope.
+ *
+ * LIMITS (1.1.0). The pre-checks below produce a good message before the cart is
+ * touched, but they are not the enforcement point. After the add, the resulting
+ * cart is validated with GuardrailValidator — resulting quantity, line-item
+ * count, and the order total in BASE currency — and an over-cap add is rolled
+ * back. Validating the result rather than the increment is what stops repeated
+ * calls stacking past the per-item cap, and it covers the configurable paths
+ * where the line item's SKU is not the SKU that was requested.
+ */
+class AddToCart extends AbstractTool
 {
     public function __construct(
         Config $config,
@@ -31,6 +53,7 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
         private readonly CartItemInterfaceFactory $cartItemFactory,
         private readonly CartResolver $cartResolver,
         private readonly CartFormatter $cartFormatter,
+        private readonly GuardrailValidator $guardrailValidator,
         private readonly ProductRepositoryInterface $productRepository,
         private readonly Configurable $configurableType,
         private readonly CartRepositoryInterface $cartRepository
@@ -43,33 +66,15 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
         return 'add_to_cart';
     }
 
-    /**
-     * MCP ToolAnnotations: mutates the cart (not read-only) but destroys
-     * nothing (not destructive); repeating the call adds MORE quantity, so
-     * NOT idempotent.
-     */
-    public function getAnnotations(): array
-    {
-        return [
-            'readOnlyHint' => false,
-            'destructiveHint' => false,
-            'idempotentHint' => false,
-            'openWorldHint' => false,
-        ];
-    }
-
     public function getDescription(): string
     {
-        return 'Add a product to an existing guest cart by SKU (use the sku field from '
-            . 'search_products or get_product). Supports simple, virtual, and configurable '
-            . 'products. For configurable products either pass the exact variant SKU directly, '
-            . 'or pass the parent SKU plus the "options" object (attribute code to option label, '
-            . 'e.g. {"size": "M", "color": "Blue"}); if options are missing, the error lists the '
-            . 'required attributes and available values. Grouped products cannot be added as one '
-            . 'unit — the error lists their component SKUs to add individually. Bundle and '
-            . 'downloadable products are not supported. Returns the updated cart summary. Fails '
-            . 'with a clear message if the SKU does not exist, is out of stock, or if adding it '
-            . 'would exceed the store\'s per-item quantity, cart size, or maximum order total limits.';
+        return 'Add a product to an existing guest cart by SKU, using the sku field from search_products or get_product.'
+            . "\n\n"
+            . 'USE THIS when the user wants to buy something or add it to their cart. For configurable products (clothing with sizes and colours), first call get_product to see the variants, then add the specific variant SKU the user chose — if they have not chosen yet, ask which size and colour before calling this. Alternatively pass the parent SKU plus an "options" map such as {"size": "M", "color": "Blue"}; if the selection is incomplete the error lists every required attribute and its available values, so you can correct it in one more call.'
+            . "\n\n"
+            . 'Grouped products cannot be added as a single unit — the error lists their component SKUs to add individually. Bundle and downloadable products are not supported.'
+            . "\n\n"
+            . 'Returns the updated cart with line items and totals. Fails with a clear message if the SKU does not exist, is out of stock, or if adding it would exceed the store\'s order limits.';
     }
 
     public function getInputSchema(): array
@@ -113,6 +118,8 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
         $qty = max(1, (int)($args['qty'] ?? 1));
         $options = is_array($args['options'] ?? null) ? $args['options'] : [];
 
+        $quote = $this->cartResolver->getQuoteByMaskedId($cartId, $storeId);
+
         $maxQty = $this->config->getMaxQtyPerItem($storeId);
         if ($qty > $maxQty) {
             throw new \InvalidArgumentException(sprintf(
@@ -122,10 +129,24 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
             ));
         }
 
-        $quote = $this->cartResolver->getQuoteByMaskedId($cartId);
+        // Best-effort pre-check so the common case gets a message before the
+        // cart is mutated. Magento merges same-SKU additions into one line and
+        // sums the quantity, so the increment alone says nothing about the cap.
+        // The authoritative check runs on the resulting cart further down.
+        $existingQty = $this->existingQtyForSku($quote, $sku);
+        if ($existingQty + $qty > $maxQty) {
+            throw new \InvalidArgumentException(sprintf(
+                'The cart already contains %s × "%s"; adding %d more would exceed the per-item limit '
+                . 'of %d for agent orders.',
+                $this->formatQty($existingQty),
+                $sku,
+                $qty,
+                $maxQty
+            ));
+        }
 
         $maxItems = $this->config->getMaxCartItems($storeId);
-        if (count($quote->getAllVisibleItems()) >= $maxItems) {
+        if ($existingQty === 0.0 && count($quote->getAllVisibleItems()) >= $maxItems) {
             throw new \InvalidArgumentException(sprintf(
                 'The cart already contains the maximum of %d line items allowed for agent orders.',
                 $maxItems
@@ -173,22 +194,24 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
                 ));
         }
 
-        // Re-load with fresh totals and enforce the order-total cap. If the cap
-        // is breached, roll the add back so the cart never enters a state that
-        // place_order would reject anyway.
-        $quote = $this->cartResolver->getQuoteByMaskedId($cartId);
-        $maxTotal = $this->config->getMaxOrderTotal($storeId);
-        if ($maxTotal > 0 && (float)$quote->getGrandTotal() > $maxTotal) {
-            $this->rollBackLastAdd($cartId, $sku);
+        // Authoritative check, against the cart as it now stands: resulting
+        // quantities, line-item count, and the order total in base currency.
+        // If anything is over, roll the add back so the cart never sits in a
+        // state place_order would reject anyway.
+        $quote = $this->cartResolver->getQuoteByMaskedId($cartId, $storeId);
+        try {
+            $this->guardrailValidator->assertItemLimits($quote, $storeId);
+            $this->guardrailValidator->assertOrderTotal($quote, $storeId);
+        } catch (\InvalidArgumentException $capBreached) {
+            $this->rollBackLastAdd($cartId, $storeId, $sku);
 
             throw new \InvalidArgumentException(sprintf(
-                'Adding "%s" (qty %d) would push the order total above the %s %s limit for agent '
-                . 'orders. The item was not added. Choose a cheaper alternative or reduce quantities.',
+                'Adding "%s" (qty %d) would push the cart past the limits for agent orders. '
+                . 'The item was not added. Choose a cheaper alternative or reduce quantities. (%s)',
                 $sku,
                 $qty,
-                number_format($maxTotal, 2),
-                (string)$quote->getQuoteCurrencyCode()
-            ));
+                $capBreached->getMessage()
+            ), 0, $capBreached);
         }
 
         return [
@@ -218,9 +241,9 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
      * buyRequest, exactly as storefront checkout would.
      */
     private function addConfigurableByChild(
-        \Magento\Quote\Model\Quote $quote,
+        CartInterface $quote,
         int $parentId,
-        \Magento\Catalog\Api\Data\ProductInterface $child,
+        ProductInterface $child,
         int $qty,
         int $storeId
     ): void {
@@ -252,10 +275,12 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
      * both accepted; unknown or incomplete selections throw with the full list
      * of required attributes and available values, so the agent can self-correct
      * in one round-trip.
+     *
+     * @param array<string, mixed> $options
      */
     private function addConfigurableByOptions(
-        \Magento\Quote\Model\Quote $quote,
-        \Magento\Catalog\Api\Data\ProductInterface $parent,
+        CartInterface $quote,
+        ProductInterface $parent,
         array $options,
         int $qty
     ): void {
@@ -305,8 +330,8 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
      * @param array<int, int> $superAttribute attribute_id => value_index
      */
     private function addWithBuyRequest(
-        \Magento\Quote\Model\Quote $quote,
-        \Magento\Catalog\Api\Data\ProductInterface $parent,
+        CartInterface $quote,
+        ProductInterface $parent,
         array $superAttribute,
         int $qty
     ): void {
@@ -334,7 +359,7 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
      * Grouped products are a display construct — the purchasable units are the
      * associated simples. Tell the agent exactly what to add instead.
      */
-    private function buildGroupedGuidance(\Magento\Catalog\Api\Data\ProductInterface $product): string
+    private function buildGroupedGuidance(ProductInterface $product): string
     {
         $children = [];
         $typeInstance = $product->getTypeInstance();
@@ -366,25 +391,81 @@ class AddToCart extends AbstractTool implements ToolAnnotationsInterface
     }
 
     /**
-     * Rolls back the most recently added line for the given SKU after a
-     * total-cap breach (covers both the repository path and the buyRequest
-     * path, where the visible line may carry the parent SKU).
+     * Quantity already in the cart for this SKU. Matches the line item's own SKU
+     * and, for configurables added through a buy request, the SKU recorded on
+     * the chosen child product.
      */
-    private function rollBackLastAdd(string $cartId, string $sku): void
+    private function existingQtyForSku(CartInterface $quote, string $sku): float
     {
-        $quote = $this->cartResolver->getQuoteByMaskedId($cartId);
-        $lastMatch = null;
         foreach ($quote->getAllVisibleItems() as $item) {
-            if ((string)$item->getSku() === $sku || str_starts_with($sku, (string)$item->getSku())) {
-                $lastMatch = $item;
+            if ((string)$item->getSku() === $sku) {
+                return (float)$item->getQty();
+            }
+            foreach ($item->getChildren() ?? [] as $child) {
+                if ((string)$child->getSku() === $sku) {
+                    return (float)$item->getQty();
+                }
             }
         }
-        if ($lastMatch === null) {
-            $items = $quote->getAllVisibleItems();
-            $lastMatch = end($items) ?: null;
+
+        return 0.0;
+    }
+
+    /**
+     * Rolls back the most recently added line for the given SKU after a cap
+     * breach. Covers both the repository path and the buyRequest path, where the
+     * visible line may carry the parent SKU rather than the requested one.
+     */
+    private function rollBackLastAdd(string $cartId, int $storeId, string $sku): void
+    {
+        try {
+            $quote = $this->cartResolver->getQuoteByMaskedId($cartId, $storeId);
+
+            $lastMatch = null;
+            foreach ($quote->getAllVisibleItems() as $item) {
+                if ((string)$item->getSku() === $sku || str_starts_with($sku, (string)$item->getSku())) {
+                    $lastMatch = $item;
+                }
+            }
+            if ($lastMatch === null) {
+                $items = $quote->getAllVisibleItems();
+                $lastMatch = end($items) ?: null;
+            }
+            if ($lastMatch !== null) {
+                $this->guestCartItemRepository->deleteById($cartId, (int)$lastMatch->getItemId());
+            }
+        } catch (\Throwable $rollbackFailed) {
+            // The caps still hold at place_order and in the guardrail plugin, so
+            // nothing unsafe can result — but the cart is now in a state the
+            // agent cannot explain. Make it findable.
+            $this->logger->error(sprintf(
+                '[Angeo_McpCheckout] Could not roll back over-cap addition of "%s" on cart %s: %s',
+                $sku,
+                $cartId,
+                $rollbackFailed->getMessage()
+            ), ['exception' => $rollbackFailed]);
         }
-        if ($lastMatch !== null) {
-            $this->guestCartItemRepository->deleteById($cartId, (int)$lastMatch->getItemId());
-        }
+    }
+
+    private function formatQty(float $qty): string
+    {
+        return rtrim(rtrim(number_format($qty, 2, '.', ''), '0'), '.');
+    }
+
+    /**
+     * MCP behavioural hints. These MUST match actual behaviour — Anthropic's
+     * Software Directory Policy requires descriptions and hints to reflect what
+     * the tool really does, and clients use destructiveHint to decide whether to
+     * ask the user for confirmation.
+     */
+    public function getAnnotations(): array
+    {
+        return [
+            'title'           => 'Add item to cart',
+            'readOnlyHint'    => false,
+            'destructiveHint' => false,
+            'idempotentHint'  => false,
+            'openWorldHint'   => false,
+        ];
     }
 }
