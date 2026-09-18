@@ -3,6 +3,65 @@
 All notable changes to `angeo/module-mcp-checkout`.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.1.3] — 2026-09-15
+
+A code-quality release, paired with `angeo/module-mcp-server` 2.2.2. No change
+to tools, schemas, guardrails or payment flow.
+
+### Changed
+
+- **PHP 8.5 allowed** in `composer.json`; requires `angeo/module-mcp-server` ^2.2.2.
+- Lower bounds of `magento/module-offline-payments` and
+  `magento/module-offline-shipping` fixed: Magento 2.4.6 ships 100.4.4 and
+  100.4.5, so the old `>=100.4.6` blocked installs on 2.4.6.
+- Adyen webhook: the HMAC key is checked as valid hex before `hex2bin()`, so the
+  `@` operator is gone. An invalid key still fails verification.
+- `CartResolver` resolves the masked cart ID through Magento's service
+  contract `MaskedQuoteIdToQuoteIdInterface` instead of loading `QuoteIdMask`
+  directly. An unknown ID still returns the same "Call create_cart first"
+  error. The new dependency is an optional constructor argument, so the
+  constructor stays compatible with 2.1.x.
+- A unit test no longer calls `setAccessible()` (deprecated in PHP 8.5).
+- `AbstractTool::execute()` stays `final` on purpose (security guardrail); the
+  coding-standard rule is suppressed on that line with a comment explaining why.
+
+- `PaymentLinkService` reads and writes the pay-link fields through
+  `Magento\Payment\Model\InfoInterface` (keyed accessors). Same stored values.
+
+### Added
+
+- GitHub Actions CI (`.github/workflows/ci.yml`) on PHP 8.1–8.5: composer
+  validate, PHP lint, Magento2 coding standard,
+  PHPUnit. PHPStan runs once, in its own job on PHP 8.2, as in
+  the Mage-OS modules. Magento
+  packages come from the Mage-OS mirror; `angeo/module-mcp-server` from Packagist.
+- `phpstan.neon` (level 5, `bitexpert/phpstan-magento`). The extension
+  generates Magento factory classes during analysis, so no stub files are
+  needed.
+- Dev dependencies: `magento/magento-coding-standard`, `phpstan/phpstan`,
+  `bitexpert/phpstan-magento`.
+
+### Build
+
+- A contract test now asserts even for tools without arguments
+  (`create_cart`), so PHPUnit no longer marks it risky.
+
+### Documentation
+
+- README: one badge row across the suite — CI, Packagist version and
+  downloads, PHP 8.1 – 8.5, supported Magento range, Mage-OS Extension
+  Directory, license.
+
+### Quality
+
+- Magento2 coding standard: 0 errors. PHPStan level 5: no errors.
+
+## [2.1.2] — 2026-09-11
+
+### Changed
+
+- Requires `angeo/module-mcp-server` ^2.2 (was ^1.1).
+
 ## [2.1.1] — 2026-09-05
 
 A tool-contract release, paired with `angeo/module-mcp-server` 2.1.1. No

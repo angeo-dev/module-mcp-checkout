@@ -7,10 +7,12 @@ declare(strict_types=1);
 
 namespace Angeo\McpCheckout\Model;
 
+use Magento\Framework\App\ObjectManager;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Quote\Api\CartRepositoryInterface;
 use Magento\Quote\Api\Data\CartInterface;
 use Magento\Quote\Model\Quote;
+use Magento\Quote\Model\MaskedQuoteIdToQuoteIdInterface;
 use Magento\Quote\Model\QuoteIdMaskFactory;
 
 /**
@@ -25,10 +27,19 @@ use Magento\Quote\Model\QuoteIdMaskFactory;
  */
 class CartResolver
 {
+    private readonly MaskedQuoteIdToQuoteIdInterface $maskedQuoteIdToQuoteId;
+
+    /**
+     * @param QuoteIdMaskFactory $quoteIdMaskFactory No longer used; kept so the
+     *                                               constructor stays compatible.
+     */
     public function __construct(
         private readonly QuoteIdMaskFactory $quoteIdMaskFactory,
-        private readonly CartRepositoryInterface $cartRepository
+        private readonly CartRepositoryInterface $cartRepository,
+        ?MaskedQuoteIdToQuoteIdInterface $maskedQuoteIdToQuoteId = null
     ) {
+        $this->maskedQuoteIdToQuoteId = $maskedQuoteIdToQuoteId
+            ?? ObjectManager::getInstance()->get(MaskedQuoteIdToQuoteIdInterface::class);
     }
 
     /**
@@ -45,8 +56,11 @@ class CartResolver
         ?int $storeId = null,
         bool $requireActive = true
     ): CartInterface {
-        $quoteIdMask = $this->quoteIdMaskFactory->create()->load($maskedCartId, 'masked_id');
-        $quoteId = (int)$quoteIdMask->getQuoteId();
+        try {
+            $quoteId = $this->maskedQuoteIdToQuoteId->execute($maskedCartId);
+        } catch (NoSuchEntityException $e) {
+            $quoteId = 0;
+        }
 
         if ($quoteId === 0) {
             throw new NoSuchEntityException(__('Cart "%1" was not found. Call create_cart first.', $maskedCartId));

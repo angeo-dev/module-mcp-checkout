@@ -122,7 +122,12 @@ class Adyen extends AbstractWebhook
             (string)($item['success'] ?? ''),
         ]);
 
-        $binaryKey = @hex2bin(trim($hmacKeyHex));
+        $hmacKeyHex = trim($hmacKeyHex);
+        // Validate first: hex2bin() raises a warning on bad input.
+        if ($hmacKeyHex === '' || strlen($hmacKeyHex) % 2 !== 0 || !ctype_xdigit($hmacKeyHex)) {
+            return false;
+        }
+        $binaryKey = hex2bin($hmacKeyHex);
         if ($binaryKey === false) {
             return false;
         }

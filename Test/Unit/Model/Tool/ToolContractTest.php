@@ -246,6 +246,8 @@ class ToolContractTest extends TestCase
         if ($properties instanceof \stdClass) {
             $properties = (array) $properties;
         }
+        // Tools without arguments (create_cart) still make one assertion.
+        $this->assertIsArray($properties);
 
         foreach ($properties as $field => $spec) {
             $carried = ($spec['description'] ?? '') !== ''

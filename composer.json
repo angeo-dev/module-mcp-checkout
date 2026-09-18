@@ -3,7 +3,7 @@
     "description": "Guest cart and checkout MCP tools for Magento 2. Adds create_cart, add_to_cart, get_cart, get_shipping_methods, set_shipping_information and place_order to the Angeo MCP Server, letting AI agents (Claude and other MCP clients) complete a full discovery-to-order flow with hard server-side guardrails and PCI-safe pay-by-link (Stripe, Mollie, Adyen).",
     "type": "magento2-module",
     "license": "MIT",
-    "version": "2.1.2",
+    "version": "2.1.3",
     "keywords": [
         "magento2",
         "mcp",
@@ -31,23 +31,26 @@
         "email": "info@angeo.dev"
     },
     "require": {
-        "php": "~8.1.0||~8.2.0||~8.3.0||~8.4.0",
-        "angeo/module-mcp-server": "^2.2",
+        "php": "~8.1.0||~8.2.0||~8.3.0||~8.4.0||~8.5.0",
+        "angeo/module-mcp-server": "^2.2.2",
         "magento/framework": ">=103.0.6 <104",
         "magento/module-quote": ">=101.2.6 <102",
         "magento/module-checkout": ">=100.4.6 <101",
         "magento/module-sales": ">=103.0.6 <104",
         "magento/module-store": ">=101.1.6 <102",
         "magento/module-directory": ">=100.4.6 <101",
-        "magento/module-offline-payments": ">=100.4.6 <101",
-        "magento/module-offline-shipping": ">=100.4.6 <101",
+        "magento/module-offline-payments": ">=100.4.4 <101",
+        "magento/module-offline-shipping": ">=100.4.5 <101",
         "magento/module-payment": ">=100.4.6 <101",
         "magento/module-catalog": ">=104.0.6 <105",
         "magento/module-configurable-product": ">=100.4.6 <101",
         "magento/module-grouped-product": ">=100.4.6 <101"
     },
     "require-dev": {
-        "phpunit/phpunit": "^9.6"
+        "phpunit/phpunit": "^9.6",
+        "magento/magento-coding-standard": "^40.0 || ^41.0",
+        "phpstan/phpstan": "^2.0",
+        "bitexpert/phpstan-magento": "^0.43"
     },
     "suggest": {
         "angeo/module-ucp": "Publish a /.well-known/ucp profile so UCP-compliant agents discover the checkout binding",
@@ -65,6 +68,18 @@
     "autoload-dev": {
         "psr-4": {
             "Angeo\\McpCheckout\\Test\\": "Test/"
+        }
+    },
+    "config": {
+        "allow-plugins": {
+            "dealerdirect/phpcodesniffer-composer-installer": true,
+            "phpstan/extension-installer": true,
+            "magento/composer-dependency-version-audit-plugin": false,
+            "mage-os/composer-dependency-version-audit-plugin": false,
+            "magento/magento-composer-installer": false,
+            "magento/inventory-composer-installer": false,
+            "laminas/laminas-dependency-plugin": false,
+            "php-http/discovery": false
         }
     }
 }

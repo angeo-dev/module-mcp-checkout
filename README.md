@@ -1,13 +1,16 @@
-[![Packagist Version](https://img.shields.io/packagist/v/angeo/module-mcp-checkout?style=flat-square)](https://packagist.org/packages/angeo/module-mcp-checkout)
-[![License](https://img.shields.io/packagist/l/angeo/module-mcp-checkout?style=flat-square)](LICENSE)
-[![PHP](https://img.shields.io/badge/PHP-8.1%20--%208.4-777bb4?style=flat-square)](composer.json)
-[![Magento](https://img.shields.io/badge/Magento-2.4.6%2B-f26322?style=flat-square)](https://github.com/magento/magento2)
-
 # MCP Checkout for Magento 2 — AI Agent Cart & Order Tools
+
+[![CI](https://github.com/angeo-dev/module-mcp-checkout/actions/workflows/ci.yml/badge.svg)](https://github.com/angeo-dev/module-mcp-checkout/actions/workflows/ci.yml)
+[![Packagist Version](https://img.shields.io/packagist/v/angeo/module-mcp-checkout)](https://packagist.org/packages/angeo/module-mcp-checkout)
+[![Downloads](https://img.shields.io/packagist/dt/angeo/module-mcp-checkout)](https://packagist.org/packages/angeo/module-mcp-checkout)
+[![PHP](https://img.shields.io/badge/PHP-8.1%20%E2%80%93%208.5-777bb4)](composer.json)
+[![Magento](https://img.shields.io/badge/Magento-2.4.6%20%E2%80%93%202.4.9-f26322)](composer.json)
+[![Mage-OS Directory](https://img.shields.io/badge/Mage--OS-Extension%20Directory-2d7d9a)](https://directory.mage-os.org/packages/angeo/module-mcp-checkout/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **Six MCP tools that let an AI agent go from a product search to a placed order in a real Magento store — with every guardrail enforced server-side, at the order choke point.**
 
-`angeo/module-mcp-checkout` extends [`angeo/module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) v1.1+ with guest cart and checkout tools, so Claude or any MCP client can complete a full **discovery → cart → checkout** flow against Magento 2 / Adobe Commerce. No browser automation, no scraping, no headless driver that breaks on the next theme deploy.
+`angeo/module-mcp-checkout` extends [`angeo/module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) 2.2.2+ with guest cart and checkout tools, so Claude or any MCP client can complete a full **discovery → cart → checkout** flow against Magento 2 / Adobe Commerce. No browser automation, no scraping, no headless driver that breaks on the next theme deploy.
 
 > **Watch it happen:** [Claude places a real order in Magento 2 via MCP](https://angeo.dev/ai-agent-checkout-in-magento-2-claude-places-a-real-order-via-mcp/) — full tool sequence and a real `order_number` from a live store.
 
@@ -122,7 +125,7 @@ Found a vulnerability? See [SECURITY.md](SECURITY.md) — please do not open a p
 ## Requirements
 
 - Magento Open Source / Adobe Commerce **2.4.6+**
-- **PHP 8.1 – 8.4** (matches `module-mcp-server`)
+- **PHP 8.1 – 8.5** (matches `module-mcp-server`)
 - [`angeo/module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) **^1.1** — for `ToolAnnotationsInterface` and annotation serialisation in `tools/list`
 - No PSP SDKs: the pay-by-link adapters call Stripe, Mollie and Adyen REST APIs directly
 

@@ -8,6 +8,7 @@ declare(strict_types=1);
 namespace Angeo\McpCheckout\Model\PayLink;
 
 use Angeo\McpCheckout\Model\Config;
+use Magento\Payment\Model\InfoInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
@@ -51,20 +52,32 @@ class PaymentLinkService
     public function getExistingLink(OrderInterface $order): ?array
     {
         $payment = $order->getPayment();
-        if ($payment === null) {
+        // The order payment is always Magento\Sales\Model\Order\Payment, which
+        // implements InfoInterface (keyed additional-information accessors).
+        if (!$payment instanceof InfoInterface) {
             return null;
         }
 
-        $url = (string)$payment->getAdditionalInformation(self::INFO_KEY_URL);
+        $url = $this->readInfo($payment, self::INFO_KEY_URL);
         if ($url === '') {
             return null;
         }
 
         return [
             'url' => $url,
-            'expires_at' => (string)$payment->getAdditionalInformation(self::INFO_KEY_EXPIRES),
-            'provider' => (string)$payment->getAdditionalInformation(self::INFO_KEY_PROVIDER),
+            'expires_at' => $this->readInfo($payment, self::INFO_KEY_EXPIRES),
+            'provider' => $this->readInfo($payment, self::INFO_KEY_PROVIDER),
         ];
+    }
+
+    /**
+     * One additional-information value as a string ('' when missing).
+     */
+    private function readInfo(InfoInterface $payment, string $key): string
+    {
+        $value = $payment->getAdditionalInformation($key);
+
+        return is_scalar($value) ? (string)$value : '';
     }
 
     /**
@@ -97,7 +110,7 @@ class PaymentLinkService
         $link = $provider->createLink($context, $storeId);
 
         $payment = $order->getPayment();
-        if ($payment !== null) {
+        if ($payment instanceof InfoInterface) {
             $payment->setAdditionalInformation(self::INFO_KEY_URL, $link['url']);
             $payment->setAdditionalInformation(self::INFO_KEY_EXPIRES, $link['expires_at']);
             $payment->setAdditionalInformation(self::INFO_KEY_PROVIDER, $providerCode);

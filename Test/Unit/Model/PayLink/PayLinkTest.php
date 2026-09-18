@@ -22,7 +22,6 @@ class PayLinkTest extends TestCase
     {
         $provider = (new \ReflectionClass(StripeProvider::class))->newInstanceWithoutConstructor();
         $method = new \ReflectionMethod($provider, 'toMinorUnits');
-        $method->setAccessible(true);
 
         return $method->invoke($provider, $amount, $currency);
     }

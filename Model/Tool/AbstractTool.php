@@ -43,6 +43,9 @@ abstract class AbstractTool implements ToolInterface, ToolAnnotationsInterface
         return $this->config->isEnabled((int)$store->getId());
     }
 
+    // Final on purpose: the availability check and argument validation below are
+    // a security guardrail that subclasses and plugins must not bypass.
+    // phpcs:ignore Magento2.PHP.FinalImplementation.FoundFinal
     final public function execute(array $arguments, StoreInterface $store): array
     {
         // Defence in depth: ToolRegistry::get() already filters by
