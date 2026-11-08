@@ -272,6 +272,21 @@ class ToolContractTest extends TestCase
     }
 
     /**
+     * place_order must not be callable without the total the user confirmed
+     * (3.0.0). Dropping either argument from `required` would quietly turn the
+     * confirmation back into a suggestion in the description.
+     */
+    public function testPlaceOrderRequiresConfirmedTotal(): void
+    {
+        $schema = $this->makeTool(PlaceOrder::class)->getInputSchema();
+
+        $this->assertContains('confirmed_total', $schema['required']);
+        $this->assertContains('confirmed_currency', $schema['required']);
+        $this->assertSame('number', $schema['properties']['confirmed_total']['type']);
+        $this->assertSame('^[A-Za-z]{3}$', $schema['properties']['confirmed_currency']['pattern']);
+    }
+
+    /**
      * @param class-string $class
      */
     private function makeTool(string $class): ToolInterface

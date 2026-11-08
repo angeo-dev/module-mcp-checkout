@@ -129,6 +129,20 @@ abstract class AbstractWebhook implements HttpPostActionInterface, CsrfAwareActi
             return;
         }
 
+        // The customer paid, but the order is gone. Nothing here can fix that, and
+        // without this line nobody would know that money needs to go back.
+        if (in_array($order->getState(), [Order::STATE_CANCELED, Order::STATE_CLOSED], true)) {
+            $this->logger->error(sprintf(
+                '[Angeo_McpCheckout][webhook:%s] Payment received for order #%s in state "%s". '
+                . 'Check it with the payment provider; a refund may be needed.',
+                $this->getProviderCode(),
+                $incrementId,
+                $order->getState()
+            ));
+
+            return;
+        }
+
         // Idempotent: replayed webhooks and out-of-order notifications no-op.
         if (!in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)) {
             return;

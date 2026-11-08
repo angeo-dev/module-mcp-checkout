@@ -4,10 +4,11 @@
 
 | Version | Supported |
 | --- | --- |
-| 2.1.x | ✅ |
-| 2.0.x | ❌ — branched before the 1.1.0 security work and does not contain it; upgrade to 2.1.0 |
-| 1.1.x | ✅ (security fixes only) |
-| 1.0.x | ❌ — contains a rate-limiter concurrency bypass, upgrade to 2.1.0 |
+| 3.0.x | ✅ |
+| 2.1.x | ❌ — has guardrail gaps fixed in 3.0.0 (see CHANGELOG), upgrade to 3.0.0 |
+| 2.0.x | ❌ — branched before the 1.1.0 security work and does not contain it; upgrade to 3.0.0 |
+| 1.1.x | ❌ — has guardrail gaps fixed in 3.0.0, upgrade to 3.0.0 |
+| 1.0.x | ❌ — contains a rate-limiter concurrency bypass, upgrade to 3.0.0 |
 
 ## Reporting a vulnerability
 

@@ -7,9 +7,11 @@ declare(strict_types=1);
 
 namespace Angeo\McpCheckout\Model\Tool;
 
+use Angeo\McpCheckout\Model\AgentQuoteRegistry;
 use Angeo\McpCheckout\Model\CartResolver;
 use Angeo\McpCheckout\Model\Config;
 use Angeo\McpCheckout\Model\GuardrailValidator;
+use Angeo\McpCheckout\Model\OrderConfirmation;
 use Angeo\McpCheckout\Model\OrderRateLimiter;
 use Angeo\McpCheckout\Model\PayLink\PaymentLinkService;
 use Angeo\McpCheckout\Model\PayLink\PaymentMethod as PayLinkMethod;
@@ -30,9 +32,10 @@ use Psr\Log\LoggerInterface;
  *
  * The boundary is Plugin\AgentOrderGuardrails, which re-runs the same
  * GuardrailValidator and claims the rate-limit slot inside
- * CartManagementInterface::placeOrder() — the one point every route to an order passes
- * through, including Magento's own anonymous guest-cart REST endpoints. Skipping
- * this tool does not skip the limits.
+ * CartManagementInterface::placeOrder() — the point the order routes pass
+ * through, including Magento's own anonymous guest-cart REST endpoints, with
+ * Plugin\AgentQuoteSubmitGuard behind it for code that calls submit() directly.
+ * Skipping this tool does not skip the limits.
  *
  * RETRY MODEL (2.1.0). Agent clients retry tool calls as a matter of course, so
  * a place_order whose response was lost to a timeout will come back. Two layers
@@ -43,6 +46,13 @@ use Psr\Log\LoggerInterface;
  * reports a clean success to the user rather than an error about a cart it can
  * no longer inspect. That makes the call safe to retry without claiming MCP
  * idempotency — a second cart holding the same items is still a second order.
+ *
+ * CONFIRMED TOTAL (3.0.0). The call must carry confirmed_total and
+ * confirmed_currency — the grand total the agent showed the user. It is checked
+ * here against the cart, and again by the guardrail plugin inside placeOrder()
+ * against the final quote, so an order is never placed at a total the user did
+ * not see. See Model\OrderConfirmation for exactly what this does and does not
+ * prove.
  *
  * PAY BY LINK (2.0.0). When the order is placed with the paylink method, the
  * PSP-hosted link is generated after placement and returned as payment_url. Link
@@ -61,7 +71,9 @@ class PlaceOrder extends AbstractTool
         private readonly GuardrailValidator $guardrailValidator,
         private readonly OrderRepositoryInterface $orderRepository,
         private readonly RemoteAddress $remoteAddress,
-        private readonly PaymentLinkService $paymentLinkService
+        private readonly PaymentLinkService $paymentLinkService,
+        private readonly OrderConfirmation $orderConfirmation,
+        private readonly AgentQuoteRegistry $agentQuoteRegistry
     ) {
         parent::__construct($config, $logger);
     }
@@ -75,7 +87,7 @@ class PlaceOrder extends AbstractTool
     {
         return 'Place the order for a fully prepared guest cart (items added, shipping information set).'
             . "\n\n"
-            . 'IMPORTANT: this creates a REAL order and cannot be undone. Only call it after you have shown the user the final total and they have explicitly confirmed they want to place the order. Never call it speculatively or to "check" anything.'
+            . 'IMPORTANT: this creates a REAL order and cannot be undone. First show the user the final grand total and currency from set_shipping_information (or get_cart), and get their explicit confirmation. Then pass exactly that total as confirmed_total and confirmed_currency. The order is refused if they do not match the cart; the error returns the current total, which you must show the user and confirm again. Never call it speculatively or to "check" anything.'
             . "\n\n"
             . 'Safe to retry: if a call times out, calling it again for the same cart returns the order that was already placed rather than creating a second one.'
             . "\n\n"
@@ -91,13 +103,26 @@ class PlaceOrder extends AbstractTool
                     'type' => 'string',
                     'description' => 'Cart ID returned by create_cart.',
                 ],
+                OrderConfirmation::ARG_TOTAL => [
+                    'type' => 'number',
+                    'exclusiveMinimum' => 0,
+                    'description' => 'The grand total the user saw and confirmed, exactly as returned by '
+                        . 'set_shipping_information or get_cart (grand_total), for example 42.5. '
+                        . 'Never estimate it and never fill it in without showing it to the user first.',
+                ],
+                OrderConfirmation::ARG_CURRENCY => [
+                    'type' => 'string',
+                    'pattern' => '^[A-Za-z]{3}$',
+                    'description' => 'Three-letter currency code of the confirmed total, exactly as returned '
+                        . 'with it (for example EUR).',
+                ],
                 'payment_method' => [
                     'type' => 'string',
                     'description' => 'Payment method code from set_shipping_information response. '
                         . 'If omitted, the first allowed method is used.',
                 ],
             ],
-            'required' => ['cart_id'],
+            'required' => ['cart_id', OrderConfirmation::ARG_TOTAL, OrderConfirmation::ARG_CURRENCY],
             'additionalProperties' => false,
         ];
     }
@@ -144,6 +169,16 @@ class PlaceOrder extends AbstractTool
             );
         }
 
+        // Confirmation: the total the user saw must be the total in the cart.
+        // Checked against the stored totals here for a fast, specific message;
+        // the plugin re-checks the final quote inside placeOrder().
+        $confirmed = $this->orderConfirmation->parse($args);
+        $this->orderConfirmation->assertTotal(
+            $confirmed,
+            (float)$quote->getGrandTotal(),
+            (string)$quote->getQuoteCurrencyCode()
+        );
+
         // Pre-flight 1: rate limits. Advisory read — the slot is actually
         // claimed by the guardrail plugin, atomically, further down the stack.
         $this->rateLimiter->assertAllowed($remoteIp, $storeId);
@@ -158,6 +193,14 @@ class PlaceOrder extends AbstractTool
         }
         $methodCode = trim((string)($args['payment_method'] ?? '')) ?: $allowed[0];
 
+        // A pay-by-link order with pay-by-link switched off would be placed with
+        // no way to pay it.
+        if ($methodCode === PayLinkMethod::CODE && !$this->config->isPayLinkEnabled($storeId)) {
+            throw new \InvalidArgumentException(
+                'Pay by link is not enabled on this store. Choose another payment method.'
+            );
+        }
+
         // Pre-flight 3: total cap against final totals (shipping and tax
         // included), quantity and line-item caps, destination country, and the
         // payment method.
@@ -171,16 +214,27 @@ class PlaceOrder extends AbstractTool
             );
         }
 
+        // A cart that did not come from create_cart, such as one an attacker made
+        // over REST and named in a prompt injection, would otherwise skip the
+        // plugin: no rate-limit slot, no audit row, no final total check.
+        $this->agentQuoteRegistry->mark($quoteId, $storeId);
+
         $payment = $this->paymentFactory->create();
         $payment->setMethod($methodCode);
 
-        // Rate-limit reservation, order tagging and the audit row all happen
-        // inside Plugin\AgentOrderGuardrails, on the far side of this call.
-        $orderId = (int)$this->paymentInformationManagement->savePaymentInformationAndPlaceOrder(
-            $cartId,
-            $email,
-            $payment
-        );
+        // Rate-limit reservation, the final confirmed-total check, order
+        // tagging and the audit row all happen inside
+        // Plugin\AgentOrderGuardrails, on the far side of this call.
+        $this->orderConfirmation->expect($quoteId, $confirmed);
+        try {
+            $orderId = (int)$this->paymentInformationManagement->savePaymentInformationAndPlaceOrder(
+                $cartId,
+                $email,
+                $payment
+            );
+        } finally {
+            $this->orderConfirmation->forget($quoteId);
+        }
 
         $order = $this->orderRepository->get($orderId);
 

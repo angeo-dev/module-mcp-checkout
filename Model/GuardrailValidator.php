@@ -111,8 +111,12 @@ class GuardrailValidator
             ?: $quote->getBillingAddress()?->getCountryId()
             ?: '');
 
+        // Fail closed (3.0.0): this runs only when an order is being placed, and
+        // an order with no destination cannot be checked against the whitelist.
         if ($countryId === '') {
-            return;
+            throw new \InvalidArgumentException(
+                'The cart has no delivery address. Call set_shipping_information first.'
+            );
         }
 
         if (!$this->config->isCountryAllowed($countryId, $storeId)) {

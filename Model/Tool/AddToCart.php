@@ -123,6 +123,7 @@ class AddToCart extends AbstractTool
         $options = is_array($args['options'] ?? null) ? $args['options'] : [];
 
         $quote = $this->cartResolver->getQuoteByMaskedId($cartId, $storeId);
+        $linesBefore = $this->lineQuantities($quote);
 
         $maxQty = $this->config->getMaxQtyPerItem($storeId);
         if ($qty > $maxQty) {
@@ -207,7 +208,7 @@ class AddToCart extends AbstractTool
             $this->guardrailValidator->assertItemLimits($quote, $storeId);
             $this->guardrailValidator->assertOrderTotal($quote, $storeId);
         } catch (\InvalidArgumentException $capBreached) {
-            $this->rollBackLastAdd($cartId, $storeId, $sku);
+            $this->restoreCart($cartId, $storeId, $linesBefore, $sku);
 
             throw new \InvalidArgumentException(sprintf(
                 'Adding "%s" (qty %d) would push the cart past the limits for agent orders. '
@@ -416,27 +417,52 @@ class AddToCart extends AbstractTool
     }
 
     /**
-     * Rolls back the most recently added line for the given SKU after a cap
-     * breach. Covers both the repository path and the buyRequest path, where the
-     * visible line may carry the parent SKU rather than the requested one.
+     * @return array<int, float> item id => quantity
      */
-    private function rollBackLastAdd(string $cartId, int $storeId, string $sku): void
+    private function lineQuantities(CartInterface $quote): array
+    {
+        $lines = [];
+        foreach ($quote->getAllVisibleItems() as $item) {
+            $lines[(int)$item->getItemId()] = (float)$item->getQty();
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Puts the cart back as it was before an over-cap add.
+     *
+     * Until 2.1.3 this deleted one line. When the add merged into an existing line,
+     * the shopper lost the units they already had. When the requested SKU matched
+     * no line, as with a configurable added by parent SKU, an unrelated line was
+     * deleted instead.
+     *
+     * @param array<int, float> $linesBefore item id => quantity
+     */
+    private function restoreCart(string $cartId, int $storeId, array $linesBefore, string $sku): void
     {
         try {
             $quote = $this->cartResolver->getQuoteByMaskedId($cartId, $storeId);
 
-            $lastMatch = null;
+            $changed = false;
+            $newLines = [];
             foreach ($quote->getAllVisibleItems() as $item) {
-                if ((string)$item->getSku() === $sku || str_starts_with($sku, (string)$item->getSku())) {
-                    $lastMatch = $item;
+                $itemId = (int)$item->getItemId();
+                if (!isset($linesBefore[$itemId])) {
+                    $newLines[] = $itemId;
+                } elseif ((float)$item->getQty() !== $linesBefore[$itemId]) {
+                    $item->setQty($linesBefore[$itemId]);
+                    $changed = true;
                 }
             }
-            if ($lastMatch === null) {
-                $items = $quote->getAllVisibleItems();
-                $lastMatch = end($items) ?: null;
+
+            if ($changed) {
+                $quote->collectTotals();
+                $this->cartRepository->save($quote);
             }
-            if ($lastMatch !== null) {
-                $this->guestCartItemRepository->deleteById($cartId, (int)$lastMatch->getItemId());
+
+            foreach ($newLines as $itemId) {
+                $this->guestCartItemRepository->deleteById($cartId, $itemId);
             }
         } catch (\Throwable $rollbackFailed) {
             // The caps still hold at place_order and in the guardrail plugin, so

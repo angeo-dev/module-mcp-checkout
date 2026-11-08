@@ -3,6 +3,76 @@
 All notable changes to `angeo/module-mcp-checkout`.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] — 2026-11-07
+
+A contract and security release. `place_order` now requires the total the user
+confirmed, so the server refuses an order at a total nobody was shown. The
+release also closes gaps in how the guardrails apply, and adds tests for the
+guardrails themselves. 2.1.x has these gaps too: upgrade.
+
+**Upgrading from 2.1.x.** No database changes. Run `setup:upgrade`,
+`setup:di:compile` and `cache:flush`. MCP agents read the new `place_order`
+schema on their own; code that calls it with only `cart_id` must add the two
+new arguments.
+
+### Changed (breaking)
+
+- **`place_order` requires `confirmed_total` and `confirmed_currency`.** The
+  agent passes the grand total and currency it showed the user, taken from
+  `set_shipping_information` or `get_cart`. MCP clients read the schema on
+  every session, so agents pick this up on their own. Code that calls the
+  tool directly with only `cart_id` must add both arguments.
+
+### Security
+
+- **Guardrails could expire on a kept-alive cart.** The cron removed the agent-cart flag 30 days after the cart was created. Magento expires carts by `updated_at`, so anyone holding a `cart_id` could keep a cart alive by touching it. Once the flag was gone, no limit applied. The flag now stays until the cart no longer exists.
+- **Added a check on `submit()`.** Code such as PayPal Express calls `submit()` directly and skips the `placeOrder()` plugin. `Plugin\AgentQuoteSubmitGuard` now refuses an agent cart on such a route. On the normal route it repeats the checks after Magento's final totals step. It is a plugin and not an observer on `sales_model_service_quote_submit_before`, because stock is subtracted on that event and a refusal there would not put it back.
+- **A cart not made by `create_cart` skipped the plugin.** `place_order` applied its own checks, but no rate-limit slot was taken and no audit row written. A prompt injection could name such a cart. `place_order` now flags every cart it orders.
+- **A second request could order a cart that was just ordered.** The quote repository caches per request, so it could still show the cart as active. The check on `submit()` now reads `is_active` directly.
+- **Stripe webhooks accepted an empty key.** If the stored secret could not be decrypted, for example after a crypt key change, a signature made with an empty key passed. It is now refused.
+- **The plugin now fails closed.** An agent cart that cannot be loaded for checking is refused. Before, it went on to the order step.
+- **A missing destination or payment method now refuses the order.** Before, these two checks were skipped when the value was empty.
+
+### Added
+
+- **Confirmed-total check, at three points.** `place_order` compares the
+  confirmation with the stored cart totals first, for a fast and specific
+  error. `Plugin\AgentOrderGuardrails` then checks it again inside
+  `CartManagementInterface::placeOrder()`, against the quote after the payment
+  method is applied, and `Plugin\AgentQuoteSubmitGuard` once more on `submit()`. A price rule, shipping or tax change, or a payment
+  surcharge that moves the total refuses the order before it exists. The error
+  returns the current total, so the agent can show it and ask again.
+- Money is compared in integer cents in the quote currency, never as floats.
+- `Model\OrderConfirmation`, with `Test\Unit\Model\OrderConfirmationTest`,
+  and a contract assertion that both arguments stay required.
+- Tests for `GuardrailValidator`, `OrderRateLimiter`, `AgentQuoteRegistry`, `AgentOrderGuardrails`, `AgentQuoteSubmitGuard`, `PlaceOrder`, `AddToCart`, `CartResolver` and the Stripe, Adyen and Mollie webhooks.
+- `Test/RedTeam/run-attacks.php`: live attacks against a staging store.
+- `Test/RedTeam/rate-limit-race.php`: races the rate limiter with parallel processes on a real database.
+- `Test/RedTeam/mutation-check.py`: removes each guardrail in turn and checks that the tests fail.
+- `docs/SAFETY-CASE.md`: threat model, attack table, evidence and known limits.
+
+### Fixed
+
+- **An over-cap `add_to_cart` could damage the cart.** It deleted a whole line, with the units the shopper already had. For a configurable added by parent SKU it could delete an unrelated line. The cart now goes back to exactly how it was.
+- **`place_order` could place a pay-by-link order with pay-by-link switched off.** The order had no way to be paid. It is now refused.
+- **A payment for a cancelled order was silent.** It is now written to the log as an error, so that someone can refund it.
+
+### Not changed
+
+- The server cannot see the conversation, so it cannot prove a person said
+  yes. What it proves: the agent read the final totals, and the order total
+  equals what the user was shown. With `destructiveHint: true`, which makes
+  clients ask the user before the call runs, that is the confirmation step.
+- Orders that do not go through the `place_order` tool (Magento's own
+  guest-cart REST endpoint) register no confirmation. They stay bound by every
+  cap, as before.
+- Retries: a retry for an already-ordered cart still returns the original
+  order with `already_placed: true`.
+
+### Documentation
+
+- README: corrected claims about "every route" and "fail-closed everywhere", the required `module-mcp-server` version, and the connection steps. Checkout tools have needed a token since 1.2.0, so the old no-auth steps did not expose them.
+
 ## [2.1.3] — 2026-09-15
 
 A code-quality release, paired with `angeo/module-mcp-server` 2.2.2. No change
@@ -315,7 +385,15 @@ They expire with normal quote lifetime; no action is needed.
 If you had deliberately enabled the cleanup cron, re-enable it after upgrading:
 **Stores → Configuration → Angeo → MCP Checkout → Demo Cleanup**.
 
-## [1.0.1]
+## [2.0.0]
+
+Pay-by-link and product-type support, branched from 1.0.x before the 1.1.0
+security work. Do not use it: see 2.1.0, which merged both lines.
+
+## [1.0.1] — 2026-07-30
+
+Covers 1.0.0 (2026-07-29) and 1.0.1.
+
 
 - Initial public release: six MCP tools (`create_cart`, `add_to_cart`,
   `get_cart`, `get_shipping_methods`, `set_shipping_information`, `place_order`),

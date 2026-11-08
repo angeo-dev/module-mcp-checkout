@@ -18,12 +18,58 @@
 
 > ⚠️ **This module lets an AI agent place real orders.** It is disabled by default. Read the [security model](#security-model) and set every limit deliberately before enabling it on a store with real payment methods.
 
+## For reviewers: AI safety summary
+
+**What it does.** This module lets an AI agent, such as Claude or any MCP client, buy in a real Magento 2 store: search, cart, shipping and order. An order is a real-world action. It reserves stock, starts fulfilment and can start a payment.
+
+**The problem.** An agent can misread a request, follow an instruction hidden in a web page, retry after a timeout, or order at a total the shopper never saw. A rule in a prompt does not stop this, because the model can ignore it. There is a second problem: Magento also accepts the agent's `cart_id` on its own anonymous REST API. Anyone who sees it can skip the agent tools completely.
+
+**How it stops unauthorized or irreversible actions.** Every limit is enforced in PHP on the server, not in the prompt:
+
+1. **Off by default.** Checkout tools stay hidden until a merchant enables them, and also when the MCP endpoint does not require a token.
+2. **Hard caps:** order total, quantity per item, line items, shipping countries, payment methods and orders per hour.
+3. **Confirmed total.** `place_order` must carry the total and currency that were shown to the shopper. A difference of one cent refuses the order.
+4. **Two choke points.** A plugin on `placeOrder()` and a last check on `submit()` apply the limits on every order route: the MCP tool, Magento's REST API, GraphQL, and code that skips `placeOrder()`.
+5. **Safe retry.** A retry after a timeout returns the first order, never a second one.
+6. **The human makes the payment.** With pay-by-link, money moves only when the person pays on the Stripe, Mollie or Adyen page. The agent never sees card data.
+7. **Signed webhooks.** Only a verified payment notice can mark an order as paid.
+
+Example: the total changed after the shopper confirmed it.
+
+```text
+→ place_order  {"cart_id": "…", "confirmed_total": 42.50, "confirmed_currency": "EUR"}
+← The order was NOT placed. The cart total is 44.50 EUR, but the confirmed total was 42.50 EUR.
+  Show the user the current total 44.50 EUR, ask them to confirm it again, and only then
+  call place_order with confirmed_total 44.50 and confirmed_currency "EUR".
+```
+
+**Demos, tests and documentation**
+
+- [Demo: Claude places a real order in Magento 2 via MCP](https://angeo.dev/ai-agent-checkout-in-magento-2-claude-places-a-real-order-via-mcp/), the normal flow on a live store.
+- 174 unit tests. Each guardrail is also removed in turn by `Test/RedTeam/mutation-check.py`, and the tests caught all 54 removals.
+- The rate limit was raced with 40 parallel processes on MariaDB. It never admitted more orders than the limit.
+- `Test/RedTeam/run-attacks.php` runs 11 attacks on a staging store, such as a leaked `cart_id`, a wrong total or a forged webhook. On demo.angeo.dev, 8 Nov 2026, every attack that could run there was stopped, and a legal order went through once, with no second order on retry. The webhook attack needs pay-by-link, which is off on the demo, so the unit tests cover it. [Full table](docs/SAFETY-CASE.md#test-results).
+- [Safety case](docs/SAFETY-CASE.md): who we defend against, every safeguard, [attacks and evidence](docs/SAFETY-CASE.md#attacks-and-evidence), [test results](docs/SAFETY-CASE.md#test-results) and [how to reproduce them](docs/SAFETY-CASE.md#reproduce-it).
+
+**Known weaknesses**
+
+- The server cannot prove that a person said yes, because it cannot see the conversation. Only pay-by-link adds a real human step, and that step covers the payment, not the creation of the order.
+- Only the total and currency are bound. Another product at the same price, or another address in an allowed country at the same shipping cost, still passes.
+- The order exists before payment. Cancelling an unpaid order is a store process.
+- Someone who orders within the limits can use up the hourly cap. New agent orders then stop until the hour passes.
+
+[All 11 known limits](docs/SAFETY-CASE.md#known-limits).
+
+**Areas for improvement:** bind the items and address to the confirmation, not only the total; compare the amount paid with the order total in webhooks; an optional approval link, so that the order is created only after the person clicks it.
+
 ## Contents
 
+- [For reviewers: AI safety summary](#for-reviewers-ai-safety-summary)
 - [Tools](#tools)
 - [Tool annotations](#tool-annotations)
 - [How it plugs into module-mcp-server](#how-it-plugs-into-module-mcp-server)
 - [Security model](#security-model)
+- [Safety case: threats, tests and limits](docs/SAFETY-CASE.md)
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Store prerequisites](#store-prerequisites-easy-to-miss)
@@ -44,14 +90,17 @@
 | `get_cart` | Line items and totals |
 | `get_shipping_methods` | Estimate shipping for a destination; enforces country whitelist |
 | `set_shipping_information` | Address + email + shipping method; returns allowed payment methods and final totals |
-| `place_order` | Places the order; pre-flights every cap for a clear agent-facing message, then the guardrail plugin re-verifies and reserves the rate-limit slot; tags and audit-logs the order; returns a PSP `payment_url` when pay-by-link is in use, and replays the original order if the call is retried |
+| `place_order` | Places the order only if `confirmed_total` / `confirmed_currency` match the cart; pre-flights every cap for a clear agent-facing message, then the guardrail plugin re-verifies and reserves the rate-limit slot; tags and audit-logs the order; returns a PSP `payment_url` when pay-by-link is in use, and replays the original order if the call is retried |
 
 Canonical agent flow:
 
 ```
 search_products → add_to_cart → get_shipping_methods
-  → set_shipping_information → user confirms total → place_order
+  → set_shipping_information → user confirms total
+  → place_order(cart_id, confirmed_total, confirmed_currency)
 ```
+
+`confirmed_total` and `confirmed_currency` are required (3.0.0). The agent passes the grand total it showed the user. If the cart total differs — even by one cent, or because a surcharge was added when the payment method was applied — the order is not placed, and the error returns the current total for the agent to confirm again.
 
 The SKU returned by the server's `search_products` / `get_product` feeds straight into `add_to_cart`.
 
@@ -88,7 +137,9 @@ Disabled by default. A limit written into a system prompt is advisory; a limit e
 
 ### Where enforcement lives
 
-Since **1.1.0** the guardrails are applied in `Plugin\AgentOrderGuardrails`, on `Magento\Quote\Model\CartManagementInterface::placeOrder()` — the single point every route to a placed order passes through. The checks inside the MCP tools remain as a fast pre-flight so the agent gets a specific, recoverable message, but they are not the boundary.
+Since **1.1.0** the guardrails are applied in `Plugin\AgentOrderGuardrails`, on `Magento\Quote\Model\CartManagementInterface::placeOrder()`, which the MCP tool, the guest-cart REST API and GraphQL all reach. Since **3.0.0** `Plugin\AgentQuoteSubmitGuard` checks again on `submit()`, before anything is changed. It refuses an agent cart that skipped the plugin, which is how code such as PayPal Express calling `submit()` directly is covered. The checks inside the MCP tools remain as a fast pre-flight so the agent gets a specific, recoverable message, but they are not the boundary.
+
+The full threat model, attack table, test evidence and limits are in [docs/SAFETY-CASE.md](docs/SAFETY-CASE.md).
 
 This matters more than it sounds. The masked `cart_id` handed to an agent is **also a valid credential for Magento's own anonymous guest-cart REST endpoints**:
 
@@ -105,6 +156,7 @@ In 1.0.x every cap lived in the tool layer, so anything holding a `cart_id` — 
 ### The guardrails
 
 - **Guest checkout only** — enforced, not assumed. Carts carrying a `customer_id` are rejected, as are carts belonging to another store view and carts already ordered. The blast radius of a compromised agent session is one guest cart.
+- **Confirmed total** (3.0.0) — `place_order` must carry the grand total and currency the user was shown. Checked against the cart in the tool, and again at the choke point against the final quote after the payment method is applied, so no order is placed at a total the user did not see. The server cannot see the conversation, so this proves the agent read the final totals and that nothing changed since — not that a person said yes. `destructiveHint` covers the second part on the client side. Orders from routes other than the tool register no confirmation and remain bound by the caps below.
 - **Payment method whitelist**, default `checkmo` (offline). Online methods must be explicitly allowed. Verified at `place_order` and again at the choke point.
 - **Order total cap** (default 100, **base currency**) — enforced at `add_to_cart` with rollback of the offending item, and re-verified against final totals including shipping and tax when the order is placed.
 - **Qty / cart-size caps** (default 5 per item, 10 line items). The quantity cap applies to the *resulting* quantity, so repeated additions of the same SKU cannot stack past it, and both are re-verified at order time.
@@ -116,7 +168,8 @@ In 1.0.x every cap lived in the tool layer, so anything holding a `cart_id` — 
 
 ### Known limits of the model
 
-- Guardrails bind to carts created through `create_cart`. A cart created by other means and then driven through the MCP tools is subject to the in-tool checks but is not flagged for the plugin.
+- A cart becomes an agent cart at `create_cart` or `place_order`. Until then, a cart created by other means is a normal storefront cart.
+- The confirmed total binds the total and currency, not the items or address. The server cannot prove a person said yes. See [all known limits](docs/SAFETY-CASE.md#known-limits).
 - The per-IP cap is advisory in any deployment behind a CDN or load balancer. Rely on the global cap.
 - `module-mcp-server` owns bearer-token validation and per-client-key rate limiting. This module's fail-safe depends on `angeo_mcp/general/require_token`.
 
@@ -126,7 +179,7 @@ Found a vulnerability? See [SECURITY.md](SECURITY.md) — please do not open a p
 
 - Magento Open Source / Adobe Commerce **2.4.6+**
 - **PHP 8.1 – 8.5** (matches `module-mcp-server`)
-- [`angeo/module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) **^1.1** — for `ToolAnnotationsInterface` and annotation serialisation in `tools/list`
+- [`angeo/module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) **^2.2.2**
 - No PSP SDKs: the pay-by-link adapters call Stripe, Mollie and Adyen REST APIs directly
 
 ## Installation
@@ -188,11 +241,11 @@ This is engineering documentation, not legal advice.
 
 ## Connecting Claude
 
-`module-mcp-server` exposes `POST /mcp` (Streamable HTTP, single request/response — no SSE, which keeps Varnish and shared-hosting compatibility trivial). Two connection paths:
+`module-mcp-server` exposes `POST /mcp` (Streamable HTTP, single request/response — no SSE, which keeps Varnish and shared-hosting compatibility trivial). 
 
-**Public demo (no auth)** — leave `angeo_mcp/general/require_token = No`. In Claude: Settings → Connectors → Add custom connector → URL `https://demo.angeo.dev/mcp` → Add, then enable it per conversation via the "+" menu. This is the frictionless "try it yourself" path for the demo store.
+The checkout tools need an authenticated endpoint: with `require_token = No` they stay hidden and only the read-only catalog tools work.
 
-**Authenticated (recommended for real stores)** — set `require_token = Yes`. Create a Magento Integration (System → Extensions → Integrations) granting only the `Angeo_McpServer::agent_access` resource, activate it, and use its **Access Token** as a Bearer token. Revoking the integration instantly cuts agent access.
+Set `require_token = Yes`. Create a Magento Integration (System → Extensions → Integrations) granting only the `Angeo_McpServer::agent_access` resource, activate it, and use its **Access Token** as a Bearer token. Revoking the integration instantly cuts agent access.
 
 Note: the claude.ai custom-connector UI negotiates OAuth, not static bearer tokens. For static-token testing use the MCP Inspector or Claude Code:
 
@@ -213,7 +266,7 @@ Example prompt:
 
 - **Magento service contracts, not HTTP self-calls** — `GuestCartManagementInterface`, `GuestCartItemRepositoryInterface`, `GuestShipmentEstimationInterface`, `GuestShippingInformationManagementInterface`, `GuestPaymentInformationManagementInterface`. Same code paths as core REST, no extra hop, compatible with checkout extensions built on those contracts.
 - **Compact tool outputs** with a `next_step` hint on each — verbose payloads measurably degrade agent decisions and waste context.
-- **Fail-closed everywhere** — missing config, an empty payment whitelist, or a breached cap blocks the order rather than falling back to something permissive.
+- **Fail-closed on missing data** — an empty payment whitelist, a cart that cannot be loaded, a missing address or a breached cap blocks the order. Explicit settings can relax a limit: an empty country list allows all countries, and 0 turns off the total cap or a rate cap.
 
 ## FAQ
 
@@ -221,10 +274,10 @@ Example prompt:
 Yes — that is what the six tools do, and there is a [recorded demo with a real order number](https://angeo.dev/ai-agent-checkout-in-magento-2-claude-places-a-real-order-via-mcp/). Which is precisely why every guardrail is enforced in Magento rather than requested in a prompt, and why the module ships disabled.
 
 **What stops an agent buying a thousand units?**
-Server-side caps: order total, quantity per item, line-item count, and orders per hour (global and per IP). All of them are re-verified inside `CartManagementInterface::placeOrder()`, not only when the item is added — so they hold even if the order request never goes through the `place_order` tool. The quantity cap applies to the resulting line quantity, so repeated small additions cannot stack past it.
+Server-side caps: order total, quantity per item, line-item count, and orders per hour (global and per IP). All of them are re-verified inside `CartManagementInterface::placeOrder()` and again inside `submit()`, not only when the item is added — so they hold even if the order request never goes through the `place_order` tool. The quantity cap applies to the resulting line quantity, so repeated small additions cannot stack past it.
 
 **Is this the same as ACP Instant Checkout?**
-No. ACP Instant Checkout is OpenAI's purchase flow inside ChatGPT and requires merchant approval — see [`module-openai-instant-checkout`](https://github.com/angeo-dev/module-openai-instant-checkout). MCP checkout is an open tool surface any MCP client can drive, with no approval process. Different clients, different gatekeeping, both worth having.
+No. ACP Instant Checkout was OpenAI's purchase flow inside ChatGPT. OpenAI stepped back from in-chat checkout in March 2026, and `module-openai-instant-checkout` is no longer developed. MCP checkout is an open tool surface any MCP client can drive, with no approval process. Different clients, different gatekeeping, both worth having.
 
 **Why guest checkout only?**
 So there are no stored credentials for an agent session to compromise, and no customer account to take over. It also keeps the module out of any flow that touches saved payment data.
@@ -259,7 +312,7 @@ MIT-licensed, no paid tier, no licence key.
 | UCP profile | [`module-ucp`](https://github.com/angeo-dev/module-ucp) · [`module-ucp-catalog`](https://github.com/angeo-dev/module-ucp-catalog) |
 | Measurement | [`module-aeo-audit`](https://github.com/angeo-dev/module-aeo-audit) |
 
-All thirteen modules: <https://angeo.dev/modules/>
+All modules: <https://angeo.dev/modules/>
 
 ## Support
 

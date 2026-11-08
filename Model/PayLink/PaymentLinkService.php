@@ -25,8 +25,8 @@ use Psr\Log\LoggerInterface;
  *
  * Fail-soft by design: if link creation fails, the order still exists in
  * pending-payment state; the caller communicates a fallback to the customer
- * and the merchant sees the error in logs + order comments. The cleanup cron
- * cancels the order later if it is never paid.
+ * and the merchant sees the error in logs + order comments. If the cleanup cron
+ * is enabled (it is off by default), it cancels the order later if never paid.
  */
 class PaymentLinkService
 {

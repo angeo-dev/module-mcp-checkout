@@ -9,6 +9,7 @@ namespace Angeo\McpCheckout\Plugin;
 
 use Angeo\McpCheckout\Model\AgentQuoteRegistry;
 use Angeo\McpCheckout\Model\GuardrailValidator;
+use Angeo\McpCheckout\Model\OrderConfirmation;
 use Angeo\McpCheckout\Model\OrderRateLimiter;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\HTTP\PhpEnvironment\RemoteAddress;
@@ -22,14 +23,20 @@ use Psr\Log\LoggerInterface;
 /**
  * The authoritative guardrail choke point for agent-created carts.
  *
- * Every route to a placed order — the place_order MCP tool, Magento's anonymous
- * guest-cart REST endpoint, GraphQL, or any third-party code built on the
- * service contracts — funnels through CartManagementInterface::placeOrder(). Enforcing
- * here, rather than only inside the MCP tools, is what makes "an agent, or a
- * malicious MCP client, cannot bypass the limits" a true statement instead of an
- * aspiration: holding a cart_id is no longer enough to escape the caps.
+ * The place_order MCP tool, Magento's anonymous guest-cart REST endpoint, GraphQL
+ * and code built on the service contracts all reach
+ * CartManagementInterface::placeOrder(). Enforcing here, rather than only inside
+ * the MCP tools, means that holding a cart_id is not enough to escape the caps.
+ * Code that calls QuoteManagement::submit() directly skips this method; for that
+ * route see Plugin\AgentQuoteSubmitGuard.
  *
  * Carts not created by an agent are untouched — the plugin returns immediately.
+ *
+ * CONFIRMED TOTAL (3.0.0). When the order comes through the place_order tool,
+ * the tool registers the total the user confirmed. It is re-checked here
+ * against the quote as it stands after the payment method is applied, before
+ * the order exists — so a surcharge or recalculation at that last step refuses
+ * the order instead of charging a total nobody saw.
  */
 class AgentOrderGuardrails
 {
@@ -40,7 +47,8 @@ class AgentOrderGuardrails
         private readonly CartRepositoryInterface $cartRepository,
         private readonly OrderRepositoryInterface $orderRepository,
         private readonly RemoteAddress $remoteAddress,
-        private readonly LoggerInterface $logger
+        private readonly LoggerInterface $logger,
+        private readonly OrderConfirmation $orderConfirmation
     ) {
     }
 
@@ -63,10 +71,19 @@ class AgentOrderGuardrails
 
         try {
             $quote = $this->cartRepository->get($quoteId);
-        } catch (\Throwable $e) {
-            // Cannot inspect the cart; let core deal with it rather than
-            // masking a genuine "cart not found" behind a guardrail error.
-            return $proceed($cartId, $paymentMethod);
+        } catch (\Exception $e) {
+            // Fail closed (3.0.0). This is a known agent cart and its limits
+            // cannot be checked, so it must not reach the order step.
+            $this->logger->error(sprintf(
+                '[Angeo_McpCheckout] Agent cart %d could not be loaded for guardrail checks: %s',
+                $quoteId,
+                $e->getMessage()
+            ), ['exception' => $e]);
+
+            throw new LocalizedException(
+                __('The order was not placed because the cart could not be checked. Please try again.'),
+                $e
+            );
         }
 
         $storeId = (int)$quote->getStoreId();
@@ -74,12 +91,19 @@ class AgentOrderGuardrails
         $remoteIp = (string)($this->remoteAddress->getRemoteAddress() ?: 'unknown');
 
         try {
-            $this->guardrailValidator->validate($quote, $storeId, $methodCode ?: null);
+            // An empty string is refused by the whitelist: an order always has a method.
+            $this->guardrailValidator->validate($quote, $storeId, (string)$methodCode);
+            $this->orderConfirmation->assertExpected(
+                $quoteId,
+                (float)$quote->getGrandTotal(),
+                (string)$quote->getQuoteCurrencyCode()
+            );
             $reservationId = $this->rateLimiter->reserve($remoteIp, $storeId);
         } catch (\InvalidArgumentException $e) {
             throw new LocalizedException(__($e->getMessage()), $e);
         }
 
+        $this->agentQuoteRegistry->beginGuardedOrder($quoteId);
         try {
             $orderId = $proceed($cartId, $paymentMethod);
         } catch (\Throwable $e) {
@@ -88,6 +112,8 @@ class AgentOrderGuardrails
             $this->rateLimiter->release($reservationId);
 
             throw $e;
+        } finally {
+            $this->agentQuoteRegistry->endGuardedOrder($quoteId);
         }
 
         $this->confirmAndTag($reservationId, (int)$orderId, $quoteId);

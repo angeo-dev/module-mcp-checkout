@@ -94,7 +94,12 @@ class Stripe extends AbstractWebhook
         if ($secretEncrypted === '') {
             throw new \InvalidArgumentException('Stripe webhook secret is not configured.');
         }
+        // decrypt() returns '' when the value cannot be read, for example after a
+        // crypt key change. An empty key would let anyone compute a valid signature.
         $secret = $this->encryptor->decrypt($secretEncrypted);
+        if ($secret === '') {
+            throw new \InvalidArgumentException('Stripe webhook secret could not be decrypted.');
+        }
 
         $timestamp = null;
         $signatures = [];

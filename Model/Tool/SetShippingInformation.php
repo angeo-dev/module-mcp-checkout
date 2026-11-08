@@ -172,7 +172,7 @@ class SetShippingInformation extends AbstractTool
                 'tax' => round((float)$totals->getTaxAmount(), 2),
                 'grand_total' => round((float)$totals->getGrandTotal(), 2),
             ],
-            'next_step' => 'Confirm the final total with the user, then call place_order with one of the payment_methods codes.',
+            'next_step' => 'Show the user the final total and get their confirmation. Then call place_order with one of the payment_methods codes, and pass totals.grand_total and totals.currency as confirmed_total and confirmed_currency.',
         ];
     }
 

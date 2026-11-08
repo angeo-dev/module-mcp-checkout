@@ -26,16 +26,27 @@
     <!--
         Authoritative guardrail enforcement (1.1.0).
 
-        CartManagementInterface::placeOrder() is the single point every route to a placed
-        order passes through — the place_order tool, Magento's anonymous
-        guest-cart REST endpoint (PUT /V1/guest-carts/{id}/order), GraphQL, and
-        anything else built on the service contracts. Enforcing here rather than
-        only inside the MCP tools is what stops a leaked cart_id from being used
-        to walk around the caps. Carts not created by an agent are unaffected.
+        The place_order tool, Magento's anonymous guest-cart REST endpoint
+        (PUT /V1/guest-carts/{id}/order), GraphQL and code built on the service
+        contracts all reach CartManagementInterface::placeOrder(). Enforcing here
+        rather than only inside the MCP tools is what stops a leaked cart_id from
+        being used to walk around the caps. Carts not created by an agent are
+        unaffected.
     -->
     <type name="Magento\Quote\Api\CartManagementInterface">
         <plugin name="angeo_mcp_checkout_agent_order_guardrails"
                 type="Angeo\McpCheckout\Plugin\AgentOrderGuardrails"
+                sortOrder="10"/>
+    </type>
+
+    <!--
+        Last check (3.0.0). Some code, such as PayPal Express, calls submit()
+        directly and skips placeOrder(). See the class for why this is a plugin
+        and not an observer on sales_model_service_quote_submit_before.
+    -->
+    <type name="Magento\Quote\Model\QuoteManagement">
+        <plugin name="angeo_mcp_checkout_agent_quote_submit_guard"
+                type="Angeo\McpCheckout\Plugin\AgentQuoteSubmitGuard"
                 sortOrder="10"/>
     </type>
 
