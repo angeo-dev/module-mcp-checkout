@@ -8,10 +8,12 @@ declare(strict_types=1);
 namespace Angeo\McpCheckout\Test\Unit\Model\Tool;
 
 use Angeo\McpCheckout\Model\Tool\AddToCart;
+use Angeo\McpCheckout\Model\Tool\ApplyCoupon;
 use Angeo\McpCheckout\Model\Tool\CreateCart;
 use Angeo\McpCheckout\Model\Tool\GetCart;
 use Angeo\McpCheckout\Model\Tool\GetShippingMethods;
 use Angeo\McpCheckout\Model\Tool\PlaceOrder;
+use Angeo\McpCheckout\Model\Tool\RemoveCoupon;
 use Angeo\McpCheckout\Model\Tool\SetShippingInformation;
 use Angeo\McpServer\Api\ToolAnnotationsInterface;
 use Angeo\McpServer\Api\ToolInterface;
@@ -56,6 +58,20 @@ class ToolContractTest extends TestCase
             'get_cart' => [GetCart::class, 'get_cart', [
                 'title' => 'Get cart contents',
                 'readOnlyHint' => true,
+                'destructiveHint' => false,
+                'idempotentHint' => true,
+                'openWorldHint' => false,
+            ]],
+            'apply_coupon' => [ApplyCoupon::class, 'apply_coupon', [
+                'title' => 'Apply coupon code',
+                'readOnlyHint' => false,
+                'destructiveHint' => false,
+                'idempotentHint' => true,
+                'openWorldHint' => false,
+            ]],
+            'remove_coupon' => [RemoveCoupon::class, 'remove_coupon', [
+                'title' => 'Remove coupon code',
+                'readOnlyHint' => false,
                 'destructiveHint' => false,
                 'idempotentHint' => true,
                 'openWorldHint' => false,

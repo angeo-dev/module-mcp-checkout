@@ -40,6 +40,8 @@ class CartFormatter
             'items_count' => count($items),
             'currency' => (string)$quote->getQuoteCurrencyCode(),
             'subtotal' => round((float)$quote->getSubtotal(), 2),
+            'coupon_code' => (string)$quote->getCouponCode() !== '' ? (string)$quote->getCouponCode() : null,
+            'discount' => round((float)$quote->getSubtotal() - (float)$quote->getSubtotalWithDiscount(), 2),
             'grand_total' => round((float)$quote->getGrandTotal(), 2),
         ];
     }

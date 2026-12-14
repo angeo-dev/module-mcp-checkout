@@ -16,6 +16,8 @@
                 <item name="angeo_create_cart" xsi:type="object">Angeo\McpCheckout\Model\Tool\CreateCart</item>
                 <item name="angeo_add_to_cart" xsi:type="object">Angeo\McpCheckout\Model\Tool\AddToCart</item>
                 <item name="angeo_get_cart" xsi:type="object">Angeo\McpCheckout\Model\Tool\GetCart</item>
+                <item name="angeo_apply_coupon" xsi:type="object">Angeo\McpCheckout\Model\Tool\ApplyCoupon</item>
+                <item name="angeo_remove_coupon" xsi:type="object">Angeo\McpCheckout\Model\Tool\RemoveCoupon</item>
                 <item name="angeo_get_shipping_methods" xsi:type="object">Angeo\McpCheckout\Model\Tool\GetShippingMethods</item>
                 <item name="angeo_set_shipping_information" xsi:type="object">Angeo\McpCheckout\Model\Tool\SetShippingInformation</item>
                 <item name="angeo_place_order" xsi:type="object">Angeo\McpCheckout\Model\Tool\PlaceOrder</item>
