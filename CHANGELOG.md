@@ -3,6 +3,17 @@
 All notable changes to `angeo/module-mcp-checkout`.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **`apply_coupon` and `remove_coupon`.** An agent can apply a coupon code the
+  user gave and remove it again. Magento's own coupon service checks the code;
+  a rejected code leaves the code already applied in place. The cart now also
+  returns `coupon_code` and `discount`. `place_order` already refuses a total
+  the user did not confirm, so a coupon applied after confirmation needs a new
+  confirmation.
+
 ## [3.0.0] — 2026-11-07
 
 A contract and security release. `place_order` now requires the total the user

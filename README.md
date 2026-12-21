@@ -8,7 +8,7 @@
 [![Mage-OS Directory](https://img.shields.io/badge/Mage--OS-Extension%20Directory-2d7d9a)](https://directory.mage-os.org/packages/angeo/module-mcp-checkout/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**Six MCP tools that let an AI agent go from a product search to a placed order in a real Magento store — with every guardrail enforced server-side, at the order choke point.**
+**Eight MCP tools that let an AI agent go from a product search to a placed order in a real Magento store — with every guardrail enforced server-side, at the order choke point.**
 
 `angeo/module-mcp-checkout` extends [`angeo/module-mcp-server`](https://github.com/angeo-dev/module-mcp-server) 2.2.2+ with guest cart and checkout tools, so Claude or any MCP client can complete a full **discovery → cart → checkout** flow against Magento 2 / Adobe Commerce. No browser automation, no scraping, no headless driver that breaks on the next theme deploy.
 
@@ -88,6 +88,8 @@ Example: the total changed after the shopper confirmed it.
 | `create_cart` | Create an empty guest cart, returns `cart_id` |
 | `add_to_cart` | Add a product by SKU — simple, virtual, and configurable (variant SKU, or parent SKU + `options`); enforces qty / item-count / order-total caps |
 | `get_cart` | Line items and totals |
+| `apply_coupon` | Apply a coupon code the user gave; Magento validates it, the cart shows `coupon_code`, `discount` and the new totals |
+| `remove_coupon` | Remove the coupon code from the cart |
 | `get_shipping_methods` | Estimate shipping for a destination; enforces country whitelist |
 | `set_shipping_information` | Address + email + shipping method; returns allowed payment methods and final totals |
 | `place_order` | Places the order only if `confirmed_total` / `confirmed_currency` match the cart; pre-flights every cap for a clear agent-facing message, then the guardrail plugin re-verifies and reserves the rate-limit slot; tags and audit-logs the order; returns a PSP `payment_url` when pay-by-link is in use, and replays the original order if the call is retried |
@@ -113,6 +115,8 @@ Every tool declares MCP `ToolAnnotations`, including a human-readable `title`, a
 | `create_cart` | Create cart | false | false | false | false |
 | `add_to_cart` | Add item to cart | false | false | false | false |
 | `get_cart` | Get cart contents | true | false | true | false |
+| `apply_coupon` | Apply coupon code | false | false | true | false |
+| `remove_coupon` | Remove coupon code | false | false | true | false |
 | `get_shipping_methods` | Get shipping methods | true | false | true | false |
 | `set_shipping_information` | Set shipping information | false | false | true | false |
 | `place_order` | Place order | false | **true** | false | **true** |
@@ -127,7 +131,7 @@ Tools implement `Angeo\McpServer\Api\ToolInterface` (verified against v1.0.0):
 
 - **Availability gating** — `isAvailable()` returns the admin enable flag, so when checkout is disabled the tools vanish from `tools/list` entirely. They never appear to agents, rather than failing at call time.
 - **Error model** — business errors are thrown as `\InvalidArgumentException`, which the server maps to an `isError` **tool result** (structured, agent-readable) rather than a protocol error, exactly as the server contract requires. Internal errors are logged in full and returned as a generic actionable message; no paths or SQL ever reach the agent.
-- **Registration** — `etc/di.xml` injects all six tools into `Angeo\McpServer\Model\Tool\ToolRegistry` via its `tools` array argument.
+- **Registration** — `etc/di.xml` injects all eight tools into `Angeo\McpServer\Model\Tool\ToolRegistry` via its `tools` array argument.
 
 No changes to `module-mcp-server` are required.
 
@@ -271,7 +275,7 @@ Example prompt:
 ## FAQ
 
 **Can an AI agent really place a live order?**
-Yes — that is what the six tools do, and there is a [recorded demo with a real order number](https://angeo.dev/ai-agent-checkout-in-magento-2-claude-places-a-real-order-via-mcp/). Which is precisely why every guardrail is enforced in Magento rather than requested in a prompt, and why the module ships disabled.
+Yes — that is what the tools do, and there is a [recorded demo with a real order number](https://angeo.dev/ai-agent-checkout-in-magento-2-claude-places-a-real-order-via-mcp/). Which is precisely why every guardrail is enforced in Magento rather than requested in a prompt, and why the module ships disabled.
 
 **What stops an agent buying a thousand units?**
 Server-side caps: order total, quantity per item, line-item count, and orders per hour (global and per IP). All of them are re-verified inside `CartManagementInterface::placeOrder()` and again inside `submit()`, not only when the item is added — so they hold even if the order request never goes through the `place_order` tool. The quantity cap applies to the resulting line quantity, so repeated small additions cannot stack past it.
